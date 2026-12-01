@@ -7,7 +7,7 @@ open-ketoan-bridge: cầu nối open-pos (tgs_pos / tgs_shop_management) ⇄ ope
 
 ## [Clone Everything](https://github.com/hoanganh8389/clone-everything)
 
-**Build business software with 90% of the work already done.**
+**Start with 90% done.**
 
 One Business Document. One App. 10 Minutes.
 
@@ -23,7 +23,7 @@ One Business Document. One App. 10 Minutes.
 
 ## [Clone Everything](https://github.com/hoanganh8389/clone-everything)
 
-**Viết phần mềm với 90% công việc đã hoàn thành.**
+**Bắt đầu với 90% đã hoàn tất.**
 
 Một tài liệu nghiệp vụ. Một ứng dụng. 10 phút.
 
