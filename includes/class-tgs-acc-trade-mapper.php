@@ -75,6 +75,9 @@ final class TGS_Acc_Trade_Mapper
         if (!empty($doc['invoice']['no'])) {
             $sale_meta['invoice'] = ['no' => (string) $doc['invoice']['no'], 'serial' => (string) ($doc['invoice']['serial'] ?? ''), 'date' => (string) ($doc['invoice']['date'] ?? '')];
         }
+        // [2026-12-02 11:45 AM Võ Hoàng] NT-BH-079 — phiếu bán Loại bán = Bán buôn (ô saleType của BH10): bản sao mang sale_type để plugin hoá đơn
+        // điện tử chọn ký hiệu bán buôn (THUE03). Phiếu bán lẻ / phiếu cũ: không ghi ô (như cũ).
+        if (($doc['saleType'] ?? '') === 'wholesale') $sale_meta['sale_type'] = 'wholesale';
         $advance = [
             'pos_sale_source' => 'Kế toán lập',
             'export_reason' => ['code' => 'XBA', 'label' => class_exists('TGS_POS_Export_Reason') ? TGS_POS_Export_Reason::label_for_code('XBA') : 'Xuất bán tại Cửa hàng'],
