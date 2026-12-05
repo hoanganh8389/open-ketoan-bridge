@@ -29,8 +29,13 @@ try {
     } else {
         $check('tắt → skipped, không hẹn', !is_wp_error($r) && $r['status'] === 'skipped' && $after === $before, json_encode([$r, $before, $after]));
     }
+    // [2026-12-05 08:40 AM Võ Hoàng] KIEM-TRA-0412 lỗi 14 — loại sự kiện lạ không còn 'skipped' (2xx, mất hẳn) mà là lỗi 501 để Core thử lại / dead (đóng góp)
     $other = TGS_Acc_Ketoan_Events::process(['id' => wp_generate_uuid4(), 'type' => 'loai.la', 'data' => []]);
-    $check('loại sự kiện lạ vẫn bỏ qua như cũ', !is_wp_error($other) && $other['status'] === 'skipped');
+    $code = is_wp_error($other) ? (int) (($other->get_error_data()['status'] ?? 0)) : 0;
+    $check('loại sự kiện lạ → lỗi 501 (không 2xx)', is_wp_error($other) && $other->get_error_code() === 'tgs_ketoan_unsupported' && $code === 501, json_encode($other));
+    $kind = TGS_Acc_Ketoan_Events::process(['id' => wp_generate_uuid4(), 'type' => 'phieu-ban.doc.recorded', 'data' => ['branchCode' => TGS_Acc_Source::shop_code(get_current_blog_id()), 'kind' => 'loai_la', 'docId' => 'x']]);
+    $kcode = is_wp_error($kind) ? (int) (($kind->get_error_data()['status'] ?? 0)) : 0;
+    $check('phiếu bán loại lạ → lỗi 501 hoặc 409 chưa nối chi nhánh (không 2xx)', is_wp_error($kind) && in_array($kcode, [501, 409], true), json_encode($kind));
 } finally {
     // Không kéo thật khi test kết thúc: gỡ các hẹn shutdown vừa thêm.
     $cbs = $GLOBALS['wp_filter']['shutdown']->callbacks[100] ?? [];

@@ -18,6 +18,7 @@
  * Chữ ký: header Bizcity-Signature `t=<giây>,v1=<hex HMAC-SHA256(TGS_KETOAN_WEBHOOK_SECRET, "<t>.<thân>")>`, lệch > 5 phút từ chối.
  * Mọi sự kiện ghi {base_prefix}tgs_acc_ketoan_inbox (id, loại, site, trạng thái, lỗi): gửi lại cùng id → trả kết quả cũ.
  * Lỗi → 5xx để Core giữ sự kiện (dead) và phát lại được sau khi sửa (mã hàng chưa có ở website, site chưa nối chi nhánh…).
+ * [2026-12-05 08:40 AM Võ Hoàng] Loại sự kiện / loại phiếu cầu nối chưa xử lý → 501 + log (trước đây 2xx 'skipped' làm mất sự kiện) (đóng góp).
  *
  * @package tgs_accounting_bridge
  */
@@ -127,7 +128,10 @@ final class TGS_Acc_Ketoan_Events
             return new WP_Error('tgs_ketoan_no_pos', 'Sự kiện máy bán POS cần plugin tgs_pos ở website', ['status' => 409]);
         }
         if (!in_array($type, ['phieu-ban.doc.recorded', 'phieu-ban.doc.cancelled'], true)) {
-            return ['status' => 'skipped', 'reason' => 'Loại sự kiện không xử lý: ' . $type];
+            // [2026-12-05 08:40 AM Võ Hoàng] KIEM-TRA-0412 lỗi 14 — loại sự kiện lạ không trả 2xx nữa (trước đây 'skipped' = Core coi đã giao,
+            // mất hẳn). Trả 501: Core (webhook app, @bizcity/platform apps.ts classify) coi MỌI mã khác 2xx là tạm thời → thử lại tối đa
+            // 10 lần, giãn 10 giây → 1 giờ, rồi dead, hiện ở /api/v1/system/events, phát lại được sau khi cầu nối biết loại này (đóng góp)
+            return self::unsupported($evt, 'Loại sự kiện cầu nối chưa xử lý: ' . $type);
         }
         $blog_id = self::blog_for_branch((string) ($data['branchCode'] ?? ''));
         if ($blog_id <= 0) {
@@ -144,7 +148,8 @@ final class TGS_Acc_Ketoan_Events
         }
         $kind = (string) ($data['kind'] ?? '');
         if (!in_array($kind, ['sale', 'sale_return'], true)) {
-            return ['status' => 'skipped', 'blog_id' => $blog_id, 'reason' => 'Loại phiếu không xử lý: ' . $kind];
+            // [2026-12-05 08:40 AM Võ Hoàng] KIEM-TRA-0412 lỗi 14 — loại phiếu bán lạ: như loại sự kiện lạ, 501 để Core giữ, không mất lặng lẽ (đóng góp)
+            return self::unsupported($evt, 'Loại phiếu cầu nối chưa xử lý: ' . ($kind === '' ? '(trống)' : $kind));
         }
         $doc = is_array($data['doc'] ?? null) ? $data['doc'] : null;
         if (!$doc) {
@@ -252,6 +257,14 @@ final class TGS_Acc_Ketoan_Events
         $r = TGS_Acc_Ledger_Mirror::apply($body);
         if (is_wp_error($r)) return $r;
         return ['status' => $r['skipped'] ? 'skipped' : 'applied', 'blog_id' => $blog_id, 'ledgerIds' => $r['ledger_ids']];
+    }
+
+    // [2026-12-05 08:40 AM Võ Hoàng] KIEM-TRA-0412 lỗi 14 — một chỗ cho "cầu nối chưa biết": ghi log + lỗi 501 (handle() giữ nguyên mã ≥ 500,
+    // hộp nhận ghi 'failed' kèm thân để tra / phát lại). Không có vòng lặp vô hạn: Core tự dừng sau 10 lần (dead) (đóng góp)
+    private static function unsupported(array $evt, $reason)
+    {
+        error_log(sprintf('[tgs_acc_ketoan_events] 501 %s — sự kiện %s (%s)', $reason, substr((string) ($evt['id'] ?? '?'), 0, 64), substr((string) ($evt['subject'] ?? ''), 0, 160)));
+        return new WP_Error('tgs_ketoan_unsupported', $reason, ['status' => 501]);
     }
 
     /** Site có mã chi nhánh trùng (không phân biệt hoa thường); 0 nếu không có. */
