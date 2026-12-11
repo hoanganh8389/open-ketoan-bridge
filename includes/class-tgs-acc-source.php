@@ -475,7 +475,46 @@ class TGS_Acc_Source
                 $out[(int) $it['doc_id']][] = $it;
             }
         }
+        return self::kct_from_catalog($out);
+    }
+
+    /**
+     * Dòng phiếu nhập / trả NCC lập trước bản sửa tsm (fix/nhap-kho-kct, 10/12) không ghi cờ KCT: thuế 0% → cầu nối gửi V00,
+     * kế toán từ chối. Tự suy giống TGS_Shop_Base_Import_Export::line_is_kct: dòng chưa có cờ, thuế suất 0 và không có tiền
+     * thuế → lấy cờ KCT của hàng ở danh mục chung (theo SKU). Thuế suất > 0 giữ nguyên số người lập. Chỉ đọc, không sửa sổ shop.
+     */
+    // [2026-12-11 09:30 AM Võ Hoàng] KCT-CU — cầu nối tự suy cờ KCT cho dòng phiếu cũ (đóng góp)
+    public static function kct_from_catalog(array $out)
+    {
+        $skus = [];
+        foreach ($out as $lines) {
+            foreach ($lines as $it) {
+                if (self::kct_unknown($it)) $skus[(string) $it['sku']] = true;
+            }
+        }
+        if (!$skus) return $out;
+        global $wpdb;
+        $t = defined('TGS_TABLE_GLOBAL_PRODUCT_NAME') ? TGS_TABLE_GLOBAL_PRODUCT_NAME : $wpdb->base_prefix . 'global_product_name';
+        if (!$wpdb->get_var("SHOW COLUMNS FROM {$t} LIKE 'global_product_is_kct'")) return $out;
+        $list = array_keys($skus);
+        $kct = array_fill_keys(array_map('strval', (array) $wpdb->get_col($wpdb->prepare(
+            "SELECT global_product_sku FROM {$t} WHERE global_product_is_kct = 1 AND global_product_sku IN (" . implode(',', array_fill(0, count($list), '%s')) . ')',
+            $list
+        ))), true);
+        foreach ($out as &$lines) {
+            foreach ($lines as &$it) {
+                if (self::kct_unknown($it) && isset($kct[(string) $it['sku']])) $it['is_kct'] = 1;
+            }
+            unset($it);
+        }
+        unset($lines);
         return $out;
+    }
+
+    private static function kct_unknown(array $it)
+    {
+        return empty($it['is_kct']) && (string) ($it['sku'] ?? '') !== ''
+            && (float) ($it['tax_percent'] ?? 0) <= 0 && abs((float) ($it['tax_amount'] ?? 0)) == 0;
     }
 
     /**
