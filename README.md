@@ -1,7 +1,7 @@
 # open-ketoan-bridge
 
 <!-- opensilk:campaign:start -->
-<p align="center"><a href="https://github.com/hoanganh8389/open-silk"><img src="https://raw.githubusercontent.com/hoanganh8389/opensilk-growth/main/brand/kill-saas-now.svg" alt="KILL SAAS NOW. 10 minutes. 90% done. If you want." width="720"></a></p>
+<p align="center"><a href="https://github.com/hoanganh8389/awesome-kill-saas"><img src="https://raw.githubusercontent.com/hoanganh8389/opensilk-growth/main/brand/kill-saas-now.svg" alt="KILL SAAS NOW. 10 minutes. 90% done. If you want." width="720"></a></p>
 
 **KILL SAAS NOW. 10 minutes. 90% done. If you want.**
 
@@ -22,7 +22,7 @@ open-ketoan-bridge: cầu nối open-pos (tgs_pos / tgs_shop_management) ⇄ ope
 <!-- opensilk:footer:start -->
 ---
 
-## [KILL SAAS NOW](https://github.com/hoanganh8389/open-silk)
+## [KILL SAAS NOW](https://github.com/hoanganh8389/awesome-kill-saas)
 
 **10 minutes. 90% done. If you want.**
 
@@ -41,7 +41,7 @@ Tools of the campaign: [Clone Everything](https://github.com/hoanganh8389/clone-
 
 ⭐ [Star OpenSilk on GitHub](https://github.com/hoanganh8389/open-silk) · [Report an issue](https://github.com/hoanganh8389/open-ketoan-bridge/issues) — Built in the open by the OpenSilk maintainers.
 
-## [Bỏ SaaS chỉ trong 10 phút](https://github.com/hoanganh8389/open-silk)
+## [Bỏ SaaS chỉ trong 10 phút](https://github.com/hoanganh8389/awesome-kill-saas)
 
 **90% đã xong, nếu bạn muốn.**
 
