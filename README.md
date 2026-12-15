@@ -41,9 +41,9 @@ Tools of the campaign: [Clone Everything](https://github.com/hoanganh8389/clone-
 
 ⭐ [Star OpenSilk on GitHub](https://github.com/hoanganh8389/open-silk) · [Report an issue](https://github.com/hoanganh8389/open-ketoan-bridge/issues) — Built in the open by the OpenSilk maintainers.
 
-## [BỎ SAAS NGAY](https://github.com/hoanganh8389/open-silk)
+## [Bỏ SaaS chỉ trong 10 phút](https://github.com/hoanganh8389/open-silk)
 
-**10 phút. 90% đã xong. Nếu bạn muốn.**
+**90% đã xong, nếu bạn muốn.**
 
 Bỏ một SaaS. Làm chủ doanh nghiệp của bạn.
 
