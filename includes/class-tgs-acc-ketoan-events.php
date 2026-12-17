@@ -11,6 +11,7 @@
  *   - phieu-ban.doc.recorded, kind sale_return → TGS_Acc_Trade_Mapper::return_to_mirror (phiếu hoàn loại 11 gắn bản sao phiếu bán gốc,
  *     tra theo originalDocKey; phiếu gốc chưa có bản sao → 409 để Core phát lại) — 15/11/2026, trước đó vào hàng chờ;
  *   - phieu-ban.doc.cancelled → TGS_Acc_Ledger_Mirror::cancel (xoá mềm các phiếu đã ghi); chưa có bản sao thì bỏ qua;
+ *   - phieu-ban.einvoice.requested → TGS_Acc_Einvoice_BH10::process (phát hành hoá đơn Viettel từ bản sao, báo số về phiếu) — 17/12/2026;
  *   - pos.return.recorded (phiếu trả máy bán React) → cầu nối tự ghi (pos_return: cùng bộ chuyển phiếu trả, gắn bản sao đơn gốc) — 15/11/2026;
  *   - pos.* khác (máy bán React) → chuyển cho tgs_pos (TGS_POS_Ketoan_Events::process) nếu shop cài; không cài thì lỗi 409 (giữ để phát lại).
  * Shop nhận: site có mã chi nhánh (TGS_Acc_Source::shop_code) = data.branchCode, không phân biệt hoa thường.
@@ -126,6 +127,14 @@ final class TGS_Acc_Ketoan_Events
                 return TGS_POS_Ketoan_Events::process($evt);
             }
             return new WP_Error('tgs_ketoan_no_pos', 'Sự kiện máy bán POS cần plugin tgs_pos ở website', ['status' => 409]);
+        }
+        // [2026-12-17 12:30 PM Võ Hoàng] NGHIEM-THU — NT-BH-130 P3: kế toán bấm Phát hành hoá đơn ở BH10 → phát hành bản sao, báo số về phiếu (đóng góp)
+        if ($type === 'phieu-ban.einvoice.requested') {
+            $blog = self::blog_for_branch((string) ($data['branchCode'] ?? ''));
+            if ($blog <= 0) {
+                return new WP_Error('tgs_ketoan_no_shop', 'Không có website nối chi nhánh ' . ($data['branchCode'] ?? '?') . ' (Cấu hình phân cấp multisite)', ['status' => 409]);
+            }
+            return TGS_Acc_Einvoice_BH10::process($data, $blog);
         }
         if (!in_array($type, ['phieu-ban.doc.recorded', 'phieu-ban.doc.cancelled'], true)) {
             // [2026-12-05 08:40 AM Võ Hoàng] KIEM-TRA-0412 lỗi 14 — loại sự kiện lạ không trả 2xx nữa (trước đây 'skipped' = Core coi đã giao,
