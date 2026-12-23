@@ -58,6 +58,8 @@ $snap = function ($blog, $pg) use ($wpdb) {
     return md5(wp_json_encode([$wpdb->get_results("SELECT * FROM {$p}local_ledger WHERE local_ledger_id IN ({$in}) ORDER BY local_ledger_id", ARRAY_A),
         $wpdb->get_results("SELECT * FROM {$p}local_ledger_item WHERE local_ledger_id IN ({$in}) ORDER BY local_ledger_item_id", ARRAY_A)]));
 };
+$GT = 'TGS_Acc_Master_Gate';
+$keep_gate = [$GT::SETTINGS_OPTION => get_site_option($GT::SETTINGS_OPTION, null), $GT::SETTINGS_LOG => get_site_option($GT::SETTINGS_LOG, null)];
 $today = current_time('Y-m-d');
 $old = date('Y-m-d', strtotime($today) - 10 * DAY_IN_SECONDS);
 
@@ -161,6 +163,42 @@ try {
         'return' => ['id' => $RT, 'lines' => [['sku' => $SKU, 'qty' => 1, 'refund' => 1000]], 'refundTotal' => 1000]]));
     $check('local: pos.return.recorded → không ghi phiếu hoàn (held / receipted)', in_array($r['status'] ?? '', ['held', 'receipted'], true) && $snap($B, $RT) === '', wp_json_encode($r, JSON_UNESCAPED_UNICODE));
 
+    /* ---- Ngưỡng BH10 ở tab "Cổng kiểm dữ liệu chủ" (chốt 23/12): mặc định, khoảng, nhật ký, quyền ---- */
+    delete_site_option($GT::SETTINGS_OPTION);
+    $st = $GT::settings();
+    $check('màn Cổng kiểm có 3 ô ngưỡng BH10, mặc định 3 / 1 / 50.000.000đ, có khoảng', $st['values']['ledger_window_days'] === 3 && $st['values']['ledger_future_days'] === 1 && $st['values']['ledger_max_total'] === 50000000
+        && $st['limits']['ledger_window_days'] === [0, 60] && $st['limits']['ledger_max_total'] === [1000000, 10000000000], wp_json_encode($st['values']));
+    $r = $GT::save_settings(['ledger_window_days' => 61], 1);
+    $r2 = $GT::save_settings(['ledger_max_total' => 500], 1);
+    $r3 = $GT::save_settings(['ledger_future_days' => '1.5'], 1);
+    $check('ngoài khoảng / không nguyên → 422, không lưu', is_wp_error($r) && is_wp_error($r2) && is_wp_error($r3) && ($r->get_error_data()['status'] ?? 0) === 422 && TGS_Acc_Ledger_Guard::setting('window_days') == 3);
+    $r = $GT::save_settings(['ledger_window_days' => 15], 1);
+    $lg = $GT::settings_log()[0] ?? [];
+    $check('quản trị mạng lưu 15 ngày → có hiệu lực + nhật ký cũ → mới', !is_wp_error($r) && TGS_Acc_Ledger_Guard::setting('window_days') == 15 && ($lg['changed']['ledger_window_days'] ?? null) === [3, 15], wp_json_encode($lg));
+    $O15 = $id(12);
+    $r = TGS_Acc_Ketoan_Events::process($sale($BR, $O15, 1, $doc('BHG2O15' . $run, $old, 1000, $SKU)));
+    $check('local: ngưỡng 15 ngày → phiếu 10 ngày trước được ghi', ($r['status'] ?? '') === 'applied', wp_json_encode($r));
+    add_filter('wp_doing_ajax', '__return_true');
+    add_filter('wp_die_ajax_handler', function () { return function ($msg = '') { throw new RuntimeException('__ajax_done__' . (is_scalar($msg) ? $msg : '')); }; });
+    $ajax = function (array $post) {
+        $_POST = $post; $_REQUEST = $post;
+        ob_start();
+        try { TGS_Acc_Master_Gate::ajax_settings_save(); return ['out' => ob_get_clean(), 'msg' => '']; }
+        catch (RuntimeException $e) { return ['out' => ob_get_clean(), 'msg' => $e->getMessage()]; }
+    };
+    $u2 = wp_insert_user(['user_login' => 'g2nguong' . $run, 'user_pass' => wp_generate_password(), 'role' => 'subscriber']);
+    add_user_to_blog($B, $u2, 'administrator');
+    wp_set_current_user($u2);
+    $res = $ajax(['ledger_window_days' => '30', 'nonce' => wp_create_nonce(TGS_Acc_Admin::NONCE)]);
+    $check('AJAX lưu ngưỡng: quản trị shop → 403, không đổi', strpos($res['out'], '"success":false') !== false && TGS_Acc_Ledger_Guard::setting('window_days') == 15, $res['out']);
+    wp_set_current_user(1);
+    $res = $ajax(['ledger_window_days' => '30', 'nonce' => 'sai']);
+    $check('AJAX lưu ngưỡng: quản trị mạng sai nonce → bị chặn', (strpos($res['msg'], '__ajax_done__-1') === 0 || $res['out'] === '-1') && TGS_Acc_Ledger_Guard::setting('window_days') == 15, wp_json_encode($res));
+    $res = $ajax(['ledger_window_days' => '30', 'nonce' => wp_create_nonce(TGS_Acc_Admin::NONCE)]);
+    $check('AJAX lưu ngưỡng: quản trị mạng + nonce → lưu 30', strpos($res['out'], '"success":true') !== false && TGS_Acc_Ledger_Guard::setting('window_days') == 30, $res['out']);
+    remove_all_filters('wp_doing_ajax');
+    wpmu_delete_user($u2);
+
     /* ---- Công tắc về ketoan → như cũ ---- */
     delete_blog_option($B, 'tgs_pos_source_mode');
     $O = $id(11);
@@ -179,6 +217,7 @@ try {
             $wpdb->delete("{$p}tgs_pos_mirror", ['pg_id' => $k]);
         }
     }
+    foreach ($keep_gate as $o => $v) { $v === null ? delete_site_option($o) : update_site_option($o, $v); }
     if ($mode_before === null || $mode_before === false) delete_blog_option($B, 'tgs_pos_source_mode'); else update_blog_option($B, 'tgs_pos_source_mode', $mode_before);
 }
 echo ($fail ? 'KẾT QUẢ: SAI ' : 'KẾT QUẢ: ĐẠT ') . "{$ok}/" . ($ok + $fail) . "\n";

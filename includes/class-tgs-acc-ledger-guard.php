@@ -14,8 +14,9 @@
  *   date-window      phiếu bán MỚI có ngày cũ hơn WINDOW_DAYS ngày hoặc sau hôm nay quá FUTURE_DAYS ngày;
  *   amount-cap       tổng tiền phiếu bán > MAX_TOTAL đồng.
  *   → vào "chờ xem" (hộp nhận cầu nối, trạng thái held, giữ thân), KHÔNG ghi, chưa trừ tồn. Quản trị mạng duyệt / bỏ (REST ledger-hold).
- * Ngưỡng: hằng wp-config TGS_ACC_LEDGER_WINDOW_DAYS / _FUTURE_DAYS / _MAX_TOTAL thắng site option `tgs_acc_ledger_guard`, rồi mặc định.
- * ĐỀ XUẤT, chờ anh Hoàng chốt: 3 ngày / 1 ngày / 50.000.000đ.
+ * Ngưỡng (chốt anh Hoàng 23/12): mặc định 3 ngày / 1 ngày / 50.000.000đ, đổi ở màn Cổng kế toán → tab "Cổng kiểm dữ liệu chủ"
+ * (chỉ quản trị mạng, nonce, kiểm khoảng, nhật ký đổi); hằng wp-config TGS_ACC_LEDGER_WINDOW_DAYS / _FUTURE_DAYS / _MAX_TOTAL thắng.
+ * Luật chống chéo nguồn chạy ở MỌI shop: quyết định của anh Hoàng ngày 23/12/2026.
  *
  * Nhật ký: site option `tgs_acc_ledger_guard_log` (200 dòng) + error_log + action `tgs_acc_ledger_guard_warn` — chỉ mã phiếu, id, luật,
  * tên trường; không ghi số tiền / khách. P-0: lớp này chỉ ở cầu nối; tắt cầu nối thì POS vẫn bán (không lớp dưới nào gọi lên).
@@ -41,7 +42,6 @@ final class TGS_Acc_Ledger_Guard
     const WINDOW_DAYS = 3;
     const FUTURE_DAYS = 1;
     const MAX_TOTAL = 50000000;
-    const SETTINGS_OPTION = 'tgs_acc_ledger_guard';
     const SETTINGS = [
         'window_days' => ['TGS_ACC_LEDGER_WINDOW_DAYS', self::WINDOW_DAYS],
         'future_days' => ['TGS_ACC_LEDGER_FUTURE_DAYS', self::FUTURE_DAYS],
@@ -56,15 +56,14 @@ final class TGS_Acc_Ledger_Guard
         add_action('rest_api_init', [__CLASS__, 'routes']);
     }
 
+    /** Ngưỡng hiệu lực: màn Cổng kiểm (TGS_Acc_Master_Gate, option mạng, hằng wp-config thắng); thiếu lớp đó thì hằng → mặc định. */
     public static function setting($key)
     {
-        [$const, $default] = self::SETTINGS[$key];
-        if (defined($const)) {
-            $v = constant($const);
-        } else {
-            $opt = get_site_option(self::SETTINGS_OPTION, []);
-            $v = is_array($opt) && array_key_exists($key, $opt) ? $opt[$key] : $default;
+        if (class_exists('TGS_Acc_Master_Gate') && isset(TGS_Acc_Master_Gate::SETTINGS['ledger_' . $key])) {
+            return (float) TGS_Acc_Master_Gate::setting('ledger_' . $key);
         }
+        [$const, $default] = self::SETTINGS[$key];
+        $v = defined($const) ? constant($const) : $default;
         return is_numeric($v) && (float) $v >= 0 ? (float) $v : (float) $default;
     }
 

@@ -16,7 +16,11 @@
         price_jump_pct: 'Ngưỡng đổi giá (%)',
         mass_stop_sale: 'Ngưỡng tắt bán hàng loạt (số mã / trang kéo)',
         tax_change_hold: 'Đổi thuế đã khai phải duyệt',
-        tax_fill_empty: 'Điền thuế kế toán cho mã WP chưa khai thuế (cả mã mới)'
+        tax_fill_empty: 'Điền thuế kế toán cho mã WP chưa khai thuế (cả mã mới)',
+        // [2026-12-23 Nguyễn Văn Thủy] G2 — phiếu BH10 kế toán lập ở shop ghi gốc ở POS: vượt ngưỡng thì vào chờ xem, chưa trừ tồn
+        ledger_window_days: 'Phiếu BH10: cũ hơn quá số ngày này → chờ xem',
+        ledger_future_days: 'Phiếu BH10: ngày sau hôm nay quá số ngày này → chờ xem',
+        ledger_max_total: 'Phiếu BH10: tổng tiền trên mức này (đồng) → chờ xem'
     };
     var RULE = {
         'price-range': 'Giá hỏng (âm / quá 10 tỷ / không phải số)', 'price-not-integer': 'Giá có số lẻ', 'price-to-zero': 'Giá về 0',
