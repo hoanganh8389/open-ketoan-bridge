@@ -87,6 +87,7 @@ Trước khi ghi đè giá / thuế / ĐVT / trạng thái bán, giá trị **đ
 - AJAX (nonce `tgs_acc_bridge` + quyền): `tgs_acc_hold_list`, `tgs_acc_hold_approve`, `tgs_acc_hold_ignore`.
 - REST chỉ đọc: `GET /wp-json/tgs-acc/v1/master-hold?status=pending`.
 - Màn: cùng tab "Cổng kiểm dữ liệu chủ" có bảng hàng chờ (lọc theo trạng thái, nút Duyệt / Bỏ qua; dòng dữ liệu hỏng chỉ có Bỏ qua). JS `assets/cong-kiem.js`, dùng lại AJAX trên.
+- Duyệt xong phát sự kiện `tgs_acc_hold_approved` với: mã dòng chờ, loại, mã, trường, luật, bảng, người duyệt, lúc duyệt, giá trị **cũ** (đúng các cột sắp ghi, đọc trước khi ghi) → **mới**. Dòng chờ vẫn giữ `decided_by` / `decided_at`. G4b nghe sự kiện này để ghi thêm vào bảng lịch sử `tgs_acc_md_history` (chốt 23/12, câu 3).
 
 **Công tắc lùi nhanh:** bỏ ô "Bật cổng" trên màn, hoặc `define('TGS_ACC_STRICT_MASTER', false);` → cổng chỉ ghi nhật ký (dòng `logged`), vẫn ghi đè như trước G4a.
 
@@ -98,10 +99,11 @@ Chạy trên WP multisite thử (bản sao riêng của môi trường `pos-ci-�
 
 | Lệnh | Kết quả |
 |---|---|
-| `wp eval-file tests/master-gate-wp-test.php` (cổng bật; gồm lưu ngưỡng, ngưỡng có hiệu lực lượt kéo kế, chế độ ×10, điền thuế mã trống, AJAX cài đặt, màn) | ĐẠT 73/73 |
+| `wp eval-file tests/master-gate-wp-test.php` (cổng bật; gồm lưu ngưỡng, ngưỡng có hiệu lực lượt kéo kế, chế độ ×10, điền thuế mã trống, AJAX cài đặt, màn, sự kiện duyệt) | ĐẠT 75/75 |
 | `wp --exec="define('TGS_ACC_STRICT_MASTER', false);" eval-file tests/master-gate-wp-test.php` | ĐẠT 28/28 |
 | `wp --exec="define('TGS_ACC_MASTER_PRICE_JUMP_PCT', 30); define('TGS_ACC_MASTER_TAX_FILL_EMPTY', false);" eval-file tests/master-gate-locked-wp-test.php` (wp-config thắng) | ĐẠT 5/5 |
 | `wp --skip-plugins=open-ketoan-bridge eval-file tests/master-gate-bridge-off-wp-test.php` | ĐẠT 4/4 |
+| sự kiện duyệt `tgs_acc_hold_approved` (strict) | đủ mã dòng chờ / người / lúc / cũ → mới; bỏ qua, duyệt hỏng, duyệt lại không phát |
 | `wp tgs-acc hold list / approve / ignore` (tay) | đúng: duyệt dòng hỏng bị từ chối, duyệt dòng đổi bất thường ghi, bỏ qua không ghi |
 | `tests/switch-wp-test.php` (hồi quy kéo danh mục) | 43 đạt / 3 sai — **giống hệt main** trên cùng môi trường (3 ca cần dữ liệu giá mà môi trường thử không có) |
 | Các test thuần `tests/*-test.php` | đạt hết (i3 / pause-cli / sc2 / trace cần `sys_temp_dir` ghi được) |
