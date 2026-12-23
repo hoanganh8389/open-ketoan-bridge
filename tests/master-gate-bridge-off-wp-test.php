@@ -6,12 +6,35 @@
  *   wp --skip-plugins=open-ketoan-bridge eval-file wp-content/plugins/open-ketoan-bridge/tests/master-gate-bridge-off-wp-test.php
  *
  * Nhập tay một thuế suất qua đúng AJAX của tsm (tgs_shop_tax_save_one) cho mã thử G4A-OFF1, rồi xoá mã thử.
+ * AJAX của tsm đòi quyền quản trị: không truyền --user=<quản trị> thì test tự chọn một quản trị (quản trị mạng trước);
+ * không có quản trị nào hoặc người truyền vào không có quyền → dừng ngay, báo "chạy với --user=<quản trị>".
  */
 // [2026-12-23 Nguyễn Văn Thủy] G4a — test tắt bridge: tsm vẫn nhập tay (đóng góp)
 
 if (!defined('ABSPATH')) { exit(1); }
 if (!preg_match('/(\.local|127\.0\.0\.1|localhost)$/i', (string) parse_url(network_site_url(), PHP_URL_HOST))) {
     fwrite(STDERR, "Từ chối: chỉ chạy trên WordPress thử.\n");
+    exit(1);
+}
+// [2026-12-23 Nguyễn Văn Thủy] G4a — AJAX của tsm đòi người đăng nhập có quyền quản trị: chưa có --user thì tự chọn một quản trị, không có thì dừng ngay (đóng góp)
+if (!get_current_user_id()) {
+    $admin = 0;
+    foreach (is_multisite() ? get_super_admins() : [] as $login) {
+        $u = get_user_by('login', $login);
+        if ($u) { $admin = (int) $u->ID; break; }
+    }
+    if (!$admin) {
+        $ids = get_users(['role' => 'administrator', 'number' => 1, 'fields' => 'ID', 'orderby' => 'ID']);
+        $admin = $ids ? (int) $ids[0] : 0;
+    }
+    if (!$admin) {
+        fwrite(STDERR, "Chưa đăng nhập và không tìm được quản trị: chạy với --user=<quản trị>.\n");
+        exit(1);
+    }
+    wp_set_current_user($admin);
+}
+if (!current_user_can('manage_options')) {
+    fwrite(STDERR, "Người chạy không có quyền quản trị: chạy với --user=<quản trị>.\n");
     exit(1);
 }
 $ok = 0; $fail = 0;
