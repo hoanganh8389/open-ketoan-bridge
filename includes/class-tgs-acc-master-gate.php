@@ -65,9 +65,14 @@ class TGS_Acc_Master_Gate
     const R_UNIT_EMPTY = 'unit-empty';
     const R_UNIT_RATIO = 'unit-ratio';
     const R_MASS_STOP = 'mass-stop-sale';
+    // [2026-12-23 Nguyễn Văn Thủy] G4b — luật cho định nghĩa KM / hạn mức / kênh bán / hình thức TT kéo về (đóng góp)
+    const R_DEF_INVALID = 'def-invalid';       // định nghĩa hỏng (thiếu mã, khuôn sai, số ngoài khoảng) → không duyệt được
+    const R_VERSION_BACK = 'version-back';     // phiên bản lùi so với bản đang có → chờ duyệt
+    const R_VERSION_REUSE = 'version-reuse';   // cùng phiên bản mà nội dung khác (bản đã phát hành không được sửa) → chờ duyệt
+    const R_MASS_DELETE = 'mass-delete';       // một lượt kéo làm biến mất ≥ ngưỡng tắt bán hàng loạt mục đang có → chờ duyệt (từng mục)
 
     /** Luật "dữ liệu hỏng": không cho duyệt (duyệt = ghi giá trị hỏng), chỉ bỏ qua; kế toán sửa rồi kéo lại. */
-    const REJECT_ONLY = [self::R_PRICE_RANGE, self::R_PRICE_INT, self::R_TAX_SET, self::R_UNIT_EMPTY, self::R_UNIT_RATIO];
+    const REJECT_ONLY = [self::R_PRICE_RANGE, self::R_PRICE_INT, self::R_TAX_SET, self::R_UNIT_EMPTY, self::R_UNIT_RATIO, self::R_DEF_INVALID];
 
     const SETTINGS_OPTION = 'tgs_acc_master_gate_settings';
     const SETTINGS_LOG = 'tgs_acc_master_gate_settings_log';
@@ -85,6 +90,7 @@ class TGS_Acc_Master_Gate
         'mass_stop_sale'  => ['TGS_ACC_MASTER_MASS_STOP_SALE', self::MASS_STOP_SALE],
         'tax_change_hold' => ['TGS_ACC_MASTER_TAX_CHANGE_HOLD', self::TAX_CHANGE_HOLD],
         'tax_fill_empty'  => ['TGS_ACC_MASTER_TAX_FILL_EMPTY', true],
+        'pull_masterdata' => ['TGS_ACC_PULL_MASTERDATA', true], // G4b: kéo định nghĩa KM / hạn mức / kênh / hình thức TT theo lịch kéo danh mục
     ];
 
     const ST_PENDING = 'pending';

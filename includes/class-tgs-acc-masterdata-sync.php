@@ -1,0 +1,482 @@
+<?php
+/**
+ * G4b — KÉO DỮ LIỆU CHỦ BÁN HÀNG TỪ KẾ TOÁN VỀ BẢNG WP (có phiên bản, cấp mạng). Kế hoạch: open-pos
+ * docs/view-framework/KE-HOACH-DOC-LAP-KE-TOAN.md §5 dòng G4; tài liệu: docs/G4B-KEO-DINH-NGHIA-KM.md.
+ *
+ * CHỈ KÉO VỀ VÀ LƯU. POS chưa đọc các bảng này (G7 mới dùng), không đổi luồng bán. Bảng plugin cũ wp_global_selling_policy* KHÔNG dùng.
+ *
+ *   kế toán (đọc mã nguồn open-ketoan, nhánh dev 892e5f443)        →  bảng WP ({base_prefix}…)
+ *   GET /api/v1/policies?domain=sale  (core.policy.list, BH18)       →  tgs_acc_md_promotion      (phiên bản = version của chính sách)
+ *   GET /api/v1/sale-programs         (hạn mức từng cửa hàng, BH12)   →  tgs_acc_md_quota          (phiên bản tự tăng khi nội dung đổi)
+ *   GET /api/v1/m/pos/channels        (kênh bán, NT-BH-031)           →  tgs_acc_md_channel        (phiên bản tự tăng)
+ *   GET /api/v1/posting/payment-methods (hình thức thanh toán)        →  tgs_acc_md_payment_method (phiên bản tự tăng)
+ *   mọi lần thêm / đổi / xoá mềm                                    →  tgs_acc_md_history        (giữ bản cũ)
+ *
+ * Mọi bảng: source = 'ketoan', source_code (mã gốc), version, content_hash, payload (JSON gốc đã chuẩn hoá), is_deleted, updated_at.
+ *
+ * Cổng kiểm (TGS_Acc_Master_Gate): định nghĩa hỏng → hàng chờ (không duyệt được), giữ bản cũ; phiên bản lùi / cùng bản khác nội dung →
+ * chờ duyệt; một lượt làm biến mất ≥ ngưỡng "tắt bán hàng loạt" mục đang có → giữ, chờ duyệt từng mục. Kéo lại cùng dữ liệu không ghi gì.
+ *
+ * Lịch: chạy sau lượt kéo danh mục (cùng cron TGS_Acc_Catalog_Sync::CRON, 5 phút) khi ô "Kéo định nghĩa KM…" bật (màn Cổng kiểm,
+ * hằng TGS_ACC_PULL_MASTERDATA thắng). Một loại lỗi API thì bỏ qua loại đó (bảng giữ nguyên), các loại khác vẫn chạy.
+ * Tắt bridge: không ai ghi các bảng này; tsm / POS không đọc chúng nên vẫn chạy như cũ (P-0 ý 4).
+ *
+ * @package tgs_accounting_bridge
+ */
+// [2026-12-23 Nguyễn Văn Thủy] G4b — kéo định nghĩa KM BH18 / hạn mức / kênh bán / hình thức TT về bảng WP mới có phiên bản (đóng góp)
+
+if (!defined('ABSPATH')) {
+    exit;
+}
+
+class TGS_Acc_Masterdata_Sync
+{
+    const DB_VERSION = '1';
+    const DB_OPTION = 'tgs_acc_md_db';
+    const STATE = 'tgs_acc_md_state';   // option mạng: [loại => ['etag', 'at', 'stat', 'error']]
+    const LOCK = 'tgs_acc_md_lock';
+    const HISTORY = 'tgs_acc_md_history';
+
+    /** loại → [đường dẫn API, tham số, bảng, cột riêng (DDL)] */
+    const KINDS = [
+        'promotion' => [
+            'path' => '/api/v1/policies', 'query' => ['domain' => 'sale'], 'table' => 'tgs_acc_md_promotion',
+            'cols' => "policy_id VARCHAR(200) NOT NULL DEFAULT '',
+            rule_contract VARCHAR(100) NOT NULL DEFAULT '',
+            upstream_hash VARCHAR(128) NOT NULL DEFAULT '',
+            effective_from DATE NULL,
+            effective_to DATE NULL,
+            branch_codes TEXT NULL,
+            channels TEXT NULL,",
+        ],
+        'quota' => [
+            'path' => '/api/v1/sale-programs', 'query' => [], 'table' => 'tgs_acc_md_quota',
+            'cols' => "program_code VARCHAR(64) NOT NULL DEFAULT '',
+            branch_code VARCHAR(32) NOT NULL DEFAULT '',
+            quota_qty DECIMAL(18,4) NOT NULL DEFAULT 0,
+            used_qty DECIMAL(18,4) NOT NULL DEFAULT 0,
+            program_version INT UNSIGNED NOT NULL DEFAULT 0,
+            valid_from DATE NULL,
+            valid_to DATE NULL,
+            program_active TINYINT(1) NOT NULL DEFAULT 1,",
+        ],
+        'channel' => [
+            'path' => '/api/v1/m/pos/channels', 'query' => [], 'table' => 'tgs_acc_md_channel',
+            'cols' => "name VARCHAR(191) NOT NULL DEFAULT '',
+            channel_kind VARCHAR(16) NOT NULL DEFAULT '',
+            sort_order INT NOT NULL DEFAULT 0,
+            is_active TINYINT(1) NOT NULL DEFAULT 1,
+            is_default TINYINT(1) NOT NULL DEFAULT 0,
+            source_updated_at VARCHAR(40) NOT NULL DEFAULT '',",
+        ],
+        'payment_method' => [
+            'path' => '/api/v1/posting/payment-methods', 'query' => [], 'table' => 'tgs_acc_md_payment_method',
+            'cols' => "name VARCHAR(191) NOT NULL DEFAULT '',
+            account_code VARCHAR(32) NOT NULL DEFAULT '',
+            is_receivable TINYINT(1) NOT NULL DEFAULT 0,
+            is_active TINYINT(1) NOT NULL DEFAULT 1,
+            sort_order INT NULL,
+            discount_rate DECIMAL(9,4) NULL,",
+        ],
+    ];
+
+    /** @var bool */
+    private $dry = false;
+    /** @var TGS_Acc_Master_Gate */
+    private $gate;
+
+    // ------------------------------------------------------------------------------------------------ khởi động / bảng
+
+    public static function init()
+    {
+        add_action('admin_init', [__CLASS__, 'maybe_install']);
+        add_action(TGS_Acc_Catalog_Sync::CRON, [__CLASS__, 'cron'], 20); // sau lượt kéo danh mục (ưu tiên 10)
+    }
+
+    public static function enabled()
+    {
+        return class_exists('TGS_Acc_Master_Gate') && (bool) TGS_Acc_Master_Gate::setting('pull_masterdata');
+    }
+
+    /** Lượt theo lịch. $api chỉ để test (do_action không truyền gì → ''). @return array|WP_Error|false false = không chạy */
+    public static function cron($api = null)
+    {
+        $api = is_object($api) ? $api : null;
+        if (!self::enabled() || (!$api && !TGS_Acc_Config::ready())) {
+            return false;
+        }
+        return (new self())->run($api ? ['api' => $api] : []);
+    }
+
+    public static function table($kind)
+    {
+        global $wpdb;
+        return $wpdb->base_prefix . ($kind === 'history' ? self::HISTORY : self::KINDS[$kind]['table']);
+    }
+
+    /** Tạo / nâng bảng (dbDelta — chạy lại không mất dữ liệu). */
+    public static function maybe_install()
+    {
+        if (get_site_option(self::DB_OPTION) === self::DB_VERSION) {
+            return;
+        }
+        global $wpdb;
+        require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+        $cs = $wpdb->get_charset_collate();
+        foreach (self::KINDS as $kind => $k) {
+            $t = self::table($kind);
+            dbDelta("CREATE TABLE {$t} (
+            id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+            source VARCHAR(16) NOT NULL DEFAULT 'ketoan',
+            source_code VARCHAR(191) NOT NULL,
+            version INT UNSIGNED NOT NULL DEFAULT 1,
+            content_hash CHAR(64) NOT NULL DEFAULT '',
+            {$k['cols']}
+            payload LONGTEXT NULL,
+            is_deleted TINYINT(1) NOT NULL DEFAULT 0,
+            deleted_at DATETIME NULL,
+            created_at DATETIME NULL,
+            updated_at DATETIME NULL,
+            pulled_at DATETIME NULL,
+            PRIMARY KEY  (id),
+            UNIQUE KEY source_code (source, source_code),
+            KEY is_deleted (is_deleted)
+        ) {$cs};");
+        }
+        $h = self::table('history');
+        dbDelta("CREATE TABLE {$h} (
+            id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+            kind VARCHAR(32) NOT NULL,
+            source VARCHAR(16) NOT NULL DEFAULT 'ketoan',
+            source_code VARCHAR(191) NOT NULL,
+            version INT UNSIGNED NOT NULL DEFAULT 1,
+            content_hash CHAR(64) NOT NULL DEFAULT '',
+            change_type VARCHAR(16) NOT NULL DEFAULT '',
+            payload LONGTEXT NULL,
+            created_at DATETIME NULL,
+            PRIMARY KEY  (id),
+            KEY kind_code (kind, source_code)
+        ) {$cs};");
+        update_site_option(self::DB_OPTION, self::DB_VERSION);
+    }
+
+    public static function state()
+    {
+        $s = get_site_option(self::STATE, []);
+        return is_array($s) ? $s : [];
+    }
+
+    // ------------------------------------------------------------------------------------------------ chạy
+
+    /**
+     * Kéo mọi loại (hoặc $o['kinds']). $o: api (client khác cấu hình), dry (chỉ đếm), full (bỏ qua etag).
+     * @return array|WP_Error [loại => ['insert', 'update', 'delete', 'same', 'held', 'skipped'?, 'error'?]]
+     */
+    public function run(array $o = [])
+    {
+        $this->dry = !empty($o['dry']);
+        $this->gate = new TGS_Acc_Master_Gate($this->dry);
+        $api = $o['api'] ?? new TGS_Acc_Api_Client();
+        if (!$api->ready()) {
+            return new WP_Error('tgs_acc_not_ready', 'Chưa cấu hình kết nối phần mềm kế toán.');
+        }
+        if (!$this->dry) {
+            $lock = (int) get_site_option(self::LOCK, 0);
+            if ($lock && time() - $lock < 600) {
+                return new WP_Error('tgs_acc_busy', 'Đang có lượt kéo dữ liệu chủ khác chạy.');
+            }
+            update_site_option(self::LOCK, time());
+            self::maybe_install();
+        }
+        $state = self::state();
+        $out = [];
+        try {
+            foreach (array_keys(self::KINDS) as $kind) {
+                if (!empty($o['kinds']) && !in_array($kind, (array) $o['kinds'], true)) {
+                    continue;
+                }
+                $out[$kind] = $this->pull($api, $kind, $state[$kind] ?? [], !empty($o['full']));
+                if (!$this->dry) {
+                    $state[$kind] = ['at' => current_time('mysql'), 'etag' => $out[$kind]['etag'] ?? ($state[$kind]['etag'] ?? ''), 'stat' => array_diff_key($out[$kind], ['etag' => 1]),
+                        'error' => $out[$kind]['error'] ?? ''];
+                }
+            }
+        } finally {
+            if (!$this->dry) {
+                update_site_option(self::STATE, $state);
+                delete_site_option(self::LOCK);
+            }
+        }
+        return $out;
+    }
+
+    private function pull($api, $kind, array $prev, $full)
+    {
+        $k = self::KINDS[$kind];
+        $res = $api->get($k['path'], $k['query']);
+        $stat = ['insert' => 0, 'update' => 0, 'delete' => 0, 'same' => 0, 'held' => 0];
+        if (is_wp_error($res)) {
+            return $stat + ['error' => $res->get_error_code()]; // bảng giữ nguyên, lượt sau thử lại
+        }
+        $data = $res['data'] ?? null;
+        if ($kind === 'promotion') {
+            $etag = is_array($data) ? (string) ($data['etag'] ?? '') : '';
+            if (!$full && $etag !== '' && $etag === (string) ($prev['etag'] ?? '')) {
+                return $stat + ['skipped' => 'etag', 'etag' => $etag];
+            }
+            $stat['etag'] = $etag;
+        }
+        $records = $this->records($kind, $data);
+        if ($records === null) {
+            return $stat + ['error' => 'shape']; // khuôn trả về sai hẳn (không phải danh sách) → không đụng bảng
+        }
+        global $wpdb;
+        $T = self::table($kind);
+        $cur = [];
+        if (get_site_option(self::DB_OPTION) === self::DB_VERSION) {
+            foreach ((array) $wpdb->get_results($wpdb->prepare("SELECT * FROM {$T} WHERE source = %s", 'ketoan'), ARRAY_A) as $r) {
+                $cur[(string) $r['source_code']] = $r;
+            }
+        }
+        $now = current_time('mysql');
+        $seen = [];
+        foreach ($records as $rec) {
+            $code = (string) $rec['code'];
+            if ($code !== '') {
+                $seen[$code] = true;
+            }
+            $old = $cur[$code] ?? null;
+            if (!empty($rec['invalid'])) {
+                $this->gate->hold($kind, $code !== '' ? $code : '(không mã)', $code, 'definition', TGS_Acc_Master_Gate::R_DEF_INVALID,
+                    $old ? json_decode((string) $old['payload'], true) : null, $rec['raw'], ['table' => $k['table'], 'where' => ['source' => 'ketoan', 'source_code' => $code], 'set' => []]);
+                $stat['held']++;
+                continue;
+            }
+            $row = $rec['cols'] + ['content_hash' => $rec['hash'], 'payload' => wp_json_encode($rec['payload'], JSON_UNESCAPED_UNICODE), 'pulled_at' => $now];
+            if (!$old) {
+                $row += ['source' => 'ketoan', 'source_code' => $code, 'version' => $rec['version'] ?? 1, 'is_deleted' => 0, 'created_at' => $now, 'updated_at' => $now];
+                $this->write('insert', $kind, $T, null, $row, $stat);
+                $this->gate->clear($kind, $code, 'definition');
+                continue;
+            }
+            if ($old['content_hash'] === $rec['hash']) {
+                $fix = [];
+                if ((int) $old['is_deleted']) {
+                    $fix = ['is_deleted' => 0, 'deleted_at' => null]; // mục quay lại (vd chương trình được bật lại) — cùng nội dung, cùng phiên bản
+                }
+                foreach ($rec['volatile'] ?? [] as $c => $v) {
+                    if ((string) $old[$c] !== (string) $v && abs((float) $old[$c] - (float) $v) >= 0.00005) {
+                        $fix[$c] = $v; // số vận hành (vd đã dùng của hạn mức): cập nhật, không lên phiên bản
+                    }
+                }
+                if ($fix) {
+                    if (!$this->dry) {
+                        $wpdb->update($T, $fix + ['updated_at' => $now], ['id' => (int) $old['id']]);
+                    }
+                    if (isset($fix['is_deleted'])) {
+                        $this->history($kind, $code, (int) $old['version'], $rec['hash'], 'restore', $rec['payload']);
+                    }
+                    $stat['update']++;
+                } else {
+                    $stat['same']++;
+                }
+                $this->gate->clear($kind, $code, 'definition');
+                continue;
+            }
+            // Nội dung đổi.
+            $version = (int) $old['version'] + 1;
+            if ($rec['version'] !== null) {
+                $version = (int) $rec['version'];
+                $rule = $version < (int) $old['version'] ? TGS_Acc_Master_Gate::R_VERSION_BACK : ($version === (int) $old['version'] ? TGS_Acc_Master_Gate::R_VERSION_REUSE : null);
+                if ($rule) {
+                    $set = $row + ['version' => $version, 'is_deleted' => 0];
+                    if ($this->gate->hold($kind, $code, $code, 'definition', $rule, ['version' => (int) $old['version'], 'hash' => $old['content_hash']],
+                        ['version' => $version, 'hash' => $rec['hash']], ['table' => $k['table'], 'where' => ['source' => 'ketoan', 'source_code' => $code], 'set' => $set])) {
+                        $stat['held']++;
+                        continue;
+                    }
+                }
+            }
+            $this->write('update', $kind, $T, $old, $row + ['version' => $version, 'is_deleted' => 0, 'deleted_at' => null, 'updated_at' => $now], $stat);
+            $this->gate->clear($kind, $code, 'definition');
+        }
+        // Mục không còn ở kế toán → xoá mềm. Biến mất hàng loạt → giữ, chờ duyệt từng mục.
+        $gone = array_filter($cur, static function ($r, $c) use ($seen) { return !(int) $r['is_deleted'] && !isset($seen[$c]); }, ARRAY_FILTER_USE_BOTH);
+        $mass = count($gone) >= TGS_Acc_Master_Gate::mass_stop_sale();
+        foreach ($gone as $code => $r) {
+            if ($mass && $this->gate->hold($kind, (string) $code, (string) $code, 'definition', TGS_Acc_Master_Gate::R_MASS_DELETE, ['is_deleted' => 0], ['is_deleted' => 1],
+                ['table' => $k['table'], 'where' => ['source' => 'ketoan', 'source_code' => (string) $code], 'set' => ['is_deleted' => 1, 'deleted_at' => $now]])) {
+                $stat['held']++;
+                continue;
+            }
+            if (!$this->dry) {
+                $wpdb->update($T, ['is_deleted' => 1, 'deleted_at' => $now, 'updated_at' => $now], ['id' => (int) $r['id']]);
+            }
+            $this->history($kind, (string) $code, (int) $r['version'], (string) $r['content_hash'], 'delete', json_decode((string) $r['payload'], true));
+            $stat['delete']++;
+        }
+        return $stat;
+    }
+
+    private function write($op, $kind, $T, $old, array $row, array &$stat)
+    {
+        global $wpdb;
+        if (!$this->dry) {
+            $op === 'insert' ? $wpdb->insert($T, $row) : $wpdb->update($T, $row, ['id' => (int) $old['id']]);
+        }
+        $this->history($kind, (string) ($row['source_code'] ?? $old['source_code']), (int) $row['version'], (string) $row['content_hash'], $op, json_decode((string) $row['payload'], true));
+        $stat[$op]++;
+    }
+
+    private function history($kind, $code, $version, $hash, $change, $payload)
+    {
+        if ($this->dry) {
+            return;
+        }
+        global $wpdb;
+        $wpdb->insert(self::table('history'), ['kind' => $kind, 'source' => 'ketoan', 'source_code' => $code, 'version' => $version, 'content_hash' => $hash,
+            'change_type' => $change, 'payload' => wp_json_encode($payload, JSON_UNESCAPED_UNICODE), 'created_at' => current_time('mysql')]);
+    }
+
+    // ------------------------------------------------------------------------------------------------ chuẩn hoá theo khuôn API
+
+    private static function hash(array $content)
+    {
+        return hash('sha256', (string) wp_json_encode($content, JSON_UNESCAPED_UNICODE));
+    }
+
+    private static function day($v)
+    {
+        return is_string($v) && preg_match('/^\d{4}-\d{2}-\d{2}$/', $v) ? $v : null;
+    }
+
+    /** Dữ liệu API → danh sách bản ghi ['code', 'version'|null, 'hash', 'cols', 'payload', 'volatile'?] hoặc ['code', 'invalid', 'raw']. null = khuôn sai hẳn. */
+    private function records($kind, $data)
+    {
+        switch ($kind) {
+            case 'promotion':
+                // core.policy.list: { asOf, etag, items: [{ policyKey, policyId, version, ruleContract, ownerModule, store, scope, effectiveFrom, effectiveTo, contentHash, params, problem? }] }
+                if (!is_array($data) || !isset($data['items']) || !is_array($data['items'])) {
+                    return null;
+                }
+                return array_map([__CLASS__, 'promotion'], array_values($data['items']));
+            case 'quota':
+                // GET /sale-programs: [{ code, version, contentHash, validFrom, validTo, isActive, quotas: [{ branchCode, quotaQty, usedQty, remaining }] , … }]
+                if (!is_array($data) || ($data && !isset($data[0]))) {
+                    return null;
+                }
+                $out = [];
+                foreach ($data as $p) {
+                    foreach (self::quota_rows((array) $p) as $r) {
+                        $out[] = $r;
+                    }
+                }
+                return $out;
+            case 'channel':
+                // pos.channel.list: { defaultCode, items: [{ code, name, kind, sortOrder, active, used, seeded, updatedAt, updatedByName }] }
+                if (!is_array($data) || !isset($data['items']) || !is_array($data['items'])) {
+                    return null;
+                }
+                $def = (string) ($data['defaultCode'] ?? '');
+                return array_map(static function ($c) use ($def) { return self::channel((array) $c, $def); }, array_values($data['items']));
+            case 'payment_method':
+                // GET /posting/payment-methods: [{ code, name, accountCode, bankAccountCode, isReceivable, isActive, note, sortOrder, discountRate, partnerCode }]
+                if (!is_array($data) || ($data && !isset($data[0]))) {
+                    return null;
+                }
+                return array_map(static function ($m) { return self::payment_method((array) $m); }, $data);
+        }
+        return null;
+    }
+
+    private static function invalid($code, $raw)
+    {
+        return ['code' => (string) $code, 'invalid' => true, 'raw' => $raw];
+    }
+
+    private static function promotion($p)
+    {
+        $p = (array) $p;
+        $code = is_string($p['policyKey'] ?? null) ? trim($p['policyKey']) : '';
+        $ver = $p['version'] ?? null;
+        $from = self::day($p['effectiveFrom'] ?? null);
+        $to = ($p['effectiveTo'] ?? null) === null ? null : self::day($p['effectiveTo']);
+        $scope = is_array($p['scope'] ?? null) ? $p['scope'] : [];
+        if ($code === '' || strlen($code) > 128 || !is_int($ver) || $ver < 1 || empty($p['ruleContract']) || !is_string($p['ruleContract'])
+            || !empty($p['problem']) || !is_array($p['params'] ?? null) || $from === null || (($p['effectiveTo'] ?? null) !== null && ($to === null || $to < $from))) {
+            return self::invalid($code, $p);
+        }
+        $payload = ['policyKey' => $code, 'policyId' => (string) ($p['policyId'] ?? ''), 'version' => $ver, 'ruleContract' => $p['ruleContract'],
+            'ownerModule' => $p['ownerModule'] ?? null, 'store' => $p['store'] ?? null, 'scope' => $scope, 'effectiveFrom' => $from, 'effectiveTo' => $to,
+            'contentHash' => (string) ($p['contentHash'] ?? ''), 'params' => $p['params']];
+        return [
+            'code' => $code, 'version' => $ver, 'hash' => self::hash($payload), 'payload' => $payload,
+            'cols' => [
+                'policy_id' => substr((string) ($p['policyId'] ?? ''), 0, 200), 'rule_contract' => substr((string) $p['ruleContract'], 0, 100),
+                'upstream_hash' => substr((string) ($p['contentHash'] ?? ''), 0, 128), 'effective_from' => $from, 'effective_to' => $to,
+                'branch_codes' => wp_json_encode(array_values((array) ($scope['branchCodes'] ?? []))), 'channels' => wp_json_encode(array_values((array) ($scope['channels'] ?? []))),
+            ],
+        ];
+    }
+
+    private static function quota_rows(array $p)
+    {
+        $prog = is_string($p['code'] ?? null) ? trim($p['code']) : '';
+        $out = [];
+        foreach ((array) ($p['quotas'] ?? []) as $q) {
+            $q = (array) $q;
+            $br = is_string($q['branchCode'] ?? null) ? trim($q['branchCode']) : '';
+            $code = $prog . '|' . $br;
+            $qty = $q['quotaQty'] ?? null;
+            $used = $q['usedQty'] ?? 0;
+            if ($prog === '' || $br === '' || !is_numeric($qty) || (float) $qty < 0 || (float) $qty > 1e9 || !is_numeric($used) || (float) $used < 0
+                || self::day($p['validFrom'] ?? null) === null || self::day($p['validTo'] ?? null) === null) {
+                $out[] = self::invalid($code, ['program' => $prog, 'quota' => $q]);
+                continue;
+            }
+            $content = ['programCode' => $prog, 'branchCode' => $br, 'quotaQty' => (float) $qty, 'programVersion' => (int) ($p['version'] ?? 0),
+                'programHash' => (string) ($p['contentHash'] ?? ''), 'validFrom' => $p['validFrom'], 'validTo' => $p['validTo'], 'isActive' => !isset($p['isActive']) || (bool) $p['isActive']];
+            $out[] = [
+                'code' => $code, 'version' => null, 'hash' => self::hash($content), 'payload' => $content + ['usedQty' => (float) $used],
+                'cols' => ['program_code' => $prog, 'branch_code' => $br, 'quota_qty' => (float) $qty, 'used_qty' => (float) $used, 'program_version' => (int) ($p['version'] ?? 0),
+                    'valid_from' => $p['validFrom'], 'valid_to' => $p['validTo'], 'program_active' => $content['isActive'] ? 1 : 0],
+                'volatile' => ['used_qty' => (float) $used],
+            ];
+        }
+        return $out;
+    }
+
+    private static function channel(array $c, $default)
+    {
+        $code = is_string($c['code'] ?? null) ? trim($c['code']) : '';
+        $kind = $c['kind'] ?? null;
+        if ($code === '' || strlen($code) > 32 || !in_array($kind, ['online', 'offline'], true) || !is_string($c['name'] ?? null) || trim($c['name']) === '') {
+            return self::invalid($code, $c);
+        }
+        $content = ['code' => $code, 'name' => trim($c['name']), 'kind' => $kind, 'sortOrder' => (int) ($c['sortOrder'] ?? 0), 'active' => !isset($c['active']) || (bool) $c['active'],
+            'isDefault' => $code === $default];
+        return [
+            'code' => $code, 'version' => null, 'hash' => self::hash($content), 'payload' => $content + ['updatedAt' => (string) ($c['updatedAt'] ?? '')],
+            'cols' => ['name' => $content['name'], 'channel_kind' => $kind, 'sort_order' => $content['sortOrder'], 'is_active' => $content['active'] ? 1 : 0,
+                'is_default' => $content['isDefault'] ? 1 : 0, 'source_updated_at' => substr((string) ($c['updatedAt'] ?? ''), 0, 40)],
+        ];
+    }
+
+    private static function payment_method(array $m)
+    {
+        $code = is_string($m['code'] ?? null) ? trim($m['code']) : '';
+        $rate = $m['discountRate'] ?? null;
+        if ($code === '' || strlen($code) > 64 || !is_string($m['name'] ?? null) || trim($m['name']) === '' || ($rate !== null && (!is_numeric($rate) || (float) $rate < 0 || (float) $rate > 100))) {
+            return self::invalid($code, $m);
+        }
+        $content = ['code' => $code, 'name' => trim($m['name']), 'accountCode' => (string) ($m['accountCode'] ?? ''), 'bankAccountCode' => $m['bankAccountCode'] ?? null,
+            'isReceivable' => !empty($m['isReceivable']), 'isActive' => !isset($m['isActive']) || (bool) $m['isActive'], 'note' => $m['note'] ?? null,
+            'sortOrder' => isset($m['sortOrder']) && $m['sortOrder'] !== null ? (int) $m['sortOrder'] : null, 'discountRate' => $rate === null ? null : (float) $rate,
+            'partnerCode' => $m['partnerCode'] ?? null];
+        return [
+            'code' => $code, 'version' => null, 'hash' => self::hash($content), 'payload' => $content,
+            'cols' => ['name' => $content['name'], 'account_code' => substr($content['accountCode'], 0, 32), 'is_receivable' => $content['isReceivable'] ? 1 : 0,
+                'is_active' => $content['isActive'] ? 1 : 0, 'sort_order' => $content['sortOrder'], 'discount_rate' => $content['discountRate']],
+        ];
+    }
+}

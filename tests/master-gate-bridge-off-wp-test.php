@@ -18,6 +18,8 @@ $ok = 0; $fail = 0;
 $check = function ($name, $cond, $extra = '') use (&$ok, &$fail) { if ($cond) { $ok++; echo "  ok  {$name}\n"; } else { $fail++; echo "SAI: {$name}" . ($extra !== '' ? " — {$extra}" : '') . "\n"; } };
 
 $check('bridge không nạp (không có cổng, không có kéo danh mục)', !class_exists('TGS_Acc_Master_Gate') && !class_exists('TGS_Acc_Catalog_Sync'));
+// [2026-12-23 Nguyễn Văn Thủy] G4b — tắt bridge thì không ai kéo định nghĩa KM / hạn mức / kênh / hình thức TT; tsm / POS không đọc bảng tgs_acc_md_*
+$check('G4b: không có lượt kéo dữ liệu chủ (lớp không nạp, cron kéo danh mục không có ai nghe)', !class_exists('TGS_Acc_Masterdata_Sync') && !has_action('tgs_acc_catalog_sync'));
 if (!function_exists('tgs_catalog_source') || !class_exists('TGS_Ajax_Tax')) { fwrite(STDERR, "Cần tsm (tgs_shop_management) đang chạy.\n"); exit(1); }
 $B = (int) get_current_blog_id();
 $check('tsm: nguồn danh mục local, không khoá sửa', tgs_catalog_source($B) === 'local' && !tgs_catalog_is_readonly());
