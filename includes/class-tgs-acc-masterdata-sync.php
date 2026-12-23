@@ -10,7 +10,7 @@
  *   GET /api/v1/sale-programs         (hạn mức từng cửa hàng, BH12)   →  tgs_acc_md_quota          (phiên bản tự tăng khi nội dung đổi)
  *   GET /api/v1/m/pos/channels        (kênh bán, NT-BH-031)           →  tgs_acc_md_channel        (phiên bản tự tăng)
  *   GET /api/v1/posting/payment-methods (hình thức thanh toán)        →  tgs_acc_md_payment_method (phiên bản tự tăng)
- *   GET /api/v1/m/pos/admin/settings + /gift-warehouse?branch= (BH17) →  tgs_acc_md_sale_setting   (theo tenant / chi nhánh, phiên bản tự tăng)
+ *   GET /api/v1/m/pos/sale-settings (lùi: /admin/settings) + /gift-warehouse?branch= (BH17) →  tgs_acc_md_sale_setting   (theo tenant / chi nhánh, phiên bản tự tăng)
  *   mọi lần thêm / đổi / xoá mềm                                    →  tgs_acc_md_history        (giữ bản cũ)
  *
  * Mọi bảng: source = 'ketoan', source_code (mã gốc), version, content_hash, payload (JSON gốc đã chuẩn hoá), is_deleted, updated_at.
@@ -84,7 +84,8 @@ class TGS_Acc_Masterdata_Sync
             discount_rate DECIMAL(9,4) NULL,",
         ],
         // [2026-12-23 Nguyễn Văn Thủy] G4b (chốt 23/12) — cài đặt bán hàng BH17 (website chỉ đọc): một dòng cả tenant + một dòng mỗi chi nhánh (đóng góp)
-        //   <tenant>|pos          ← GET /api/v1/m/pos/admin/settings (pos.admin.settings, quyền pos:report): hạn trả, trả khác shop, công tắc tính năng…
+        //   <tenant>|pos          ← GET /api/v1/m/pos/sale-settings (pos.settings.read, quyền hẹp pos:settings-read — đề xuất 23/12, chưa lên kế toán);
+        //                           kế toán trả 403 / 404 (bản cũ) → lùi về GET /api/v1/m/pos/admin/settings (pos.admin.settings, quyền pos:report): hạn trả, trả khác shop, công tắc tính năng
         //   <tenant>|gift:<chi nhánh> ← GET /api/v1/m/pos/gift-warehouse?branch= (pos.gift-warehouse.get, quyền catalog:read): kho bán / kho quà (KKM)
         'sale_setting' => [
             'path' => '', 'query' => [], 'table' => 'tgs_acc_md_sale_setting',
@@ -101,12 +102,18 @@ class TGS_Acc_Masterdata_Sync
         ],
     ];
 
+    // [2026-12-23 Nguyễn Văn Thủy] G4b — đọc cài đặt bán hàng bằng lệnh hẹp của kế toán trước, 403 / 404 thì lùi admin/settings; chỉ giữ khoá an toàn (đóng góp)
+    /** Lệnh đọc hẹp cho cầu nối (pos.settings.read, quyền pos:settings-read trong phạm vi khoá documents:write) — đường đề xuất, chờ kế toán chốt. */
+    const SETTINGS_READ_PATH = '/api/v1/m/pos/sale-settings';
+    /** Đường cũ (pos.admin.settings, quyền pos:report) — chỉ dùng khi lệnh hẹp trả 403 / 404 (kế toán chưa lên bản có lệnh hẹp). */
     const SETTINGS_PATH = '/api/v1/m/pos/admin/settings';
     const GIFT_PATH = '/api/v1/m/pos/gift-warehouse';
     const TENANT_PATH = '/api/v1/tenant';
     /** Công tắc máy bán ở BH17 (khoá bizcity.pos.feature_*, modules/pos/api/settings.ts) → tên trong cột features. */
     const FEATURES = ['featureCustomerEdit' => 'customerEdit', 'featureStockOthers' => 'stockOthers', 'featureManualPromoAll' => 'manualPromoAll',
         'featureSellOnCredit' => 'sellOnCredit', 'featureOnlineOrders' => 'onlineOrders', 'featureInvoiceHold' => 'invoiceHold', 'featureShipCollect' => 'shipCollect'];
+    /** Khoá cài đặt website giữ (ngoài FEATURES): hạn trả, hạn riêng từng shop, trả khác shop, shop không nhận. Khoá khác (lý do két, kho, chế độ ghi sổ…) bỏ — hai đường cho cùng một băm. */
+    const SAFE_VALUES = ['returnDays', 'returnDaysByShop', 'returnCrossShop', 'returnCrossShopOffShops'];
 
     /** @var bool */
     private $dry = false;
@@ -295,6 +302,7 @@ class TGS_Acc_Masterdata_Sync
             if ($f['partial']) {
                 $stat['partial'] = $f['partial'];
             }
+            $stat['settings_via'] = $f['via'];
             return $this->apply($kind, $k, $records, $prefix, $keep, $stat);
         }
         $res = $api->get($k['path'], $k['query']);
@@ -475,7 +483,7 @@ class TGS_Acc_Masterdata_Sync
     /**
      * Đọc cài đặt bán hàng: mã tenant (GET /api/v1/tenant) → dòng cả tenant (admin/settings) + mỗi chi nhánh một dòng kho quà.
      * Một nhóm đọc lỗi → bỏ nhóm đó (giữ dòng cũ, không xoá mềm), nhóm khác vẫn ghi. Đọc mã tenant lỗi / tất cả lỗi → WP_Error.
-     * @return array|WP_Error ['records', 'prefix', 'keep', 'partial']
+     * @return array|WP_Error ['records', 'prefix', 'keep', 'partial', 'via' => sale-settings | admin/settings]
      */
     private function sale_setting_records($api)
     {
@@ -491,7 +499,12 @@ class TGS_Acc_Masterdata_Sync
         $keep = [];
         $partial = [];
         $ok = 0;
-        $res = $api->get(self::SETTINGS_PATH, []);
+        $via = 'sale-settings';
+        $res = $api->get(self::SETTINGS_READ_PATH, []);
+        if (is_wp_error($res) && in_array(self::http_status($res), [403, 404], true)) {
+            $via = 'admin/settings'; // kế toán chưa có lệnh hẹp (404) hoặc khoá chưa được cấp quyền hẹp (403) → đường cũ
+            $res = $api->get(self::SETTINGS_PATH, []);
+        }
         if (is_wp_error($res)) {
             $keep[] = $tenant . '|pos';
             $partial['pos'] = $res->get_error_code();
@@ -516,7 +529,21 @@ class TGS_Acc_Masterdata_Sync
         if (!$branches) {
             $keep[] = $tenant . '|gift:'; // chưa biết chi nhánh nào → không xoá mềm dòng kho quà cũ
         }
-        return ['records' => $records, 'prefix' => $tenant . '|', 'keep' => $keep, 'partial' => $partial];
+        return ['records' => $records, 'prefix' => $tenant . '|', 'keep' => $keep, 'partial' => $partial, 'via' => $via];
+    }
+
+    /** Mã HTTP của lỗi API: data.status (TGS_Acc_API_Client), hoặc mã dạng http_NNN, hoặc mã lỗi chuẩn FORBIDDEN / NOT_FOUND / UNAUTHORIZED; không rõ → 0. */
+    private static function http_status($e)
+    {
+        $d = $e->get_error_data();
+        if (is_array($d) && isset($d['status']) && (int) $d['status'] > 0) {
+            return (int) $d['status'];
+        }
+        $c = (string) $e->get_error_code();
+        if (preg_match('/^http_(\d{3})$/', $c, $m)) {
+            return (int) $m[1];
+        }
+        return ['FORBIDDEN' => 403, 'NOT_FOUND' => 404, 'UNAUTHORIZED' => 401][$c] ?? 0;
     }
 
     /** Khoá danh sách "<cửa hàng>=<giá trị>" (parseWarehouseMap của module pos): mảng chuỗi, mỗi chuỗi có '=' ở giữa. */
@@ -554,10 +581,14 @@ class TGS_Acc_Masterdata_Sync
         foreach (self::FEATURES as $fk => $name) {
             $feat[$name] = ($v[$fk] ?? false) === true;
         }
+        $allow = array_flip(array_merge(self::SAFE_VALUES, array_keys(self::FEATURES)));
+        $v = array_intersect_key($v, $allow); // chỉ khoá an toàn: lệnh hẹp và admin/settings cho cùng một băm
         ksort($v);
+        $keys = is_array($data['keys'] ?? null) ? array_intersect_key($data['keys'], $allow) : [];
+        ksort($keys);
         $content = ['tenant' => $tenant, 'scope' => 'tenant', 'values' => $v];
         return [
-            'code' => $code, 'version' => null, 'hash' => self::hash($content), 'payload' => $content + ['keys' => is_array($data['keys'] ?? null) ? $data['keys'] : []],
+            'code' => $code, 'version' => null, 'hash' => self::hash($content), 'payload' => $content + ['keys' => $keys],
             'cols' => ['tenant_ref' => $tenant, 'scope_type' => 'tenant', 'branch_code' => '', 'setting_group' => 'pos', 'return_days' => $days,
                 'return_cross_shop' => $v['returnCrossShop'] ? 1 : 0, 'features' => wp_json_encode($feat), 'sale_warehouse' => null, 'gift_warehouse' => null, 'gift_issue' => null],
         ];

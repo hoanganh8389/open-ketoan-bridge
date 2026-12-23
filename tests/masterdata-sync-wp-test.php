@@ -71,6 +71,15 @@ $api = new class($F) {
         $kind = ['/api/v1/policies' => 'promotion', '/api/v1/sale-programs' => 'quota', '/api/v1/m/pos/channels' => 'channel', '/api/v1/posting/payment-methods' => 'payment_method'][$path] ?? '';
         if ($kind === 'promotion' && isset($q['at'])) { $kind = 'promotion_ahead'; }
         if ($path === '/api/v1/tenant') { return $this->f['ss'] === null ? new WP_Error('http_403', 'Không có quyền') : ['data' => ['id' => '01TEN', 'code' => $this->f['ss']['tenant'], 'name' => 'Công ty']]; }
+        // lệnh hẹp pos.settings.read: kế toán mới trả đúng các khoá an toàn; ss_read_404 = kế toán cũ chưa có lệnh, ss_read_403 = khoá chưa được cấp quyền hẹp
+        if ($path === '/api/v1/m/pos/sale-settings') {
+            if (in_array('ss_read_404', $this->f['err'], true)) { return new WP_Error('NOT_FOUND', 'Không có đường này', ['status' => 404]); }
+            if (in_array('ss_read_403', $this->f['err'], true)) { return new WP_Error('FORBIDDEN', 'Thiếu quyền pos:settings-read', ['status' => 403]); }
+            if (in_array('ss_read_500', $this->f['err'], true)) { return new WP_Error('http_500', 'Kế toán lỗi'); }
+            $safe = array_flip(['returnDays', 'returnDaysByShop', 'returnCrossShop', 'returnCrossShopOffShops', 'featureCustomerEdit', 'featureStockOthers', 'featureManualPromoAll',
+                'featureSellOnCredit', 'featureOnlineOrders', 'featureInvoiceHold', 'featureShipCollect']);
+            return ['data' => ['values' => array_intersect_key($this->f['ss']['pos']['values'], $safe), 'keys' => array_intersect_key($this->f['ss']['pos']['keys'], $safe)]];
+        }
         if ($path === '/api/v1/m/pos/admin/settings') { return in_array('ss_pos', $this->f['err'], true) ? new WP_Error('http_403', 'Thiếu quyền pos:report') : ['data' => $this->f['ss']['pos']]; }
         if ($path === '/api/v1/m/pos/gift-warehouse') {
             $b = (string) ($q['branch'] ?? '');
@@ -319,6 +328,8 @@ $ss = function ($code) use ($row) { return $row('sale_setting', $code); };
 $r = $run(['kinds' => ['sale_setting']]);
 $t = $ss('TGS|pos');
 $check('cài đặt bán hàng: thêm 1 dòng cả tenant + 2 dòng chi nhánh (kho quà)', ($r['sale_setting']['insert'] ?? 0) === 3, wp_json_encode($r));
+$check('kế toán có lệnh hẹp: đọc /sale-settings, KHÔNG gọi admin/settings', ($r['sale_setting']['settings_via'] ?? '') === 'sale-settings'
+    && in_array('/api/v1/m/pos/sale-settings', $api->calls, true) && !in_array('/api/v1/m/pos/admin/settings', $api->calls, true));
 $check('dòng tenant: tenant_ref TGS, scope tenant, hạn trả 3, nhận trả khác shop, công tắc tính năng (bán nợ, xem tồn shop khác bật)', $t && $t['tenant_ref'] === 'TGS' && $t['scope_type'] === 'tenant' && $t['branch_code'] === ''
     && (int) $t['return_days'] === 3 && (int) $t['return_cross_shop'] === 1 && json_decode($t['features'], true) === ['customerEdit' => false, 'stockOthers' => true, 'manualPromoAll' => false, 'sellOnCredit' => true, 'onlineOrders' => false, 'invoiceHold' => false, 'shipCollect' => false]
     && (int) $t['version'] === 1 && $t['source'] === 'ketoan');
@@ -330,6 +341,24 @@ $check('chính sách trả hàng theo chi nhánh (đúng luật bootstrap): GT1 
 $h0 = $hist('sale_setting');
 $r = $run(['kinds' => ['sale_setting']]);
 $check('kéo lại cùng dữ liệu → 3 giống, không ghi lịch sử', $r['sale_setting']['same'] === 3 && $hist('sale_setting') === $h0);
+$pl = json_decode($t['payload'], true);
+$check('chỉ giữ khoá an toàn (hạn trả, shop, công tắc): không lý do két, kho, chế độ ghi sổ, bill Z', isset($pl['values']['returnDays'], $pl['values']['returnDaysByShop'], $pl['values']['featureSellOnCredit'])
+    && !array_intersect(['cashShortReason', 'cashOverReason', 'giftWarehouses', 'returnBadWarehouses', 'billZMode', 'postingMode', 'postingNowShops', 'cashDiffAlert'], array_keys($pl['values'])), wp_json_encode($pl));
+// kế toán chưa lên bản có lệnh hẹp (404) / khoá chưa có quyền hẹp (403) → lùi admin/settings; cùng nội dung thì không đổi phiên bản
+foreach (['ss_read_404' => 404, 'ss_read_403' => 403] as $e => $st) {
+    $F['err'] = [$e];
+    $api->calls = [];
+    $r = $run(['kinds' => ['sale_setting']]);
+    $check("lệnh hẹp trả {$st} → lùi admin/settings, dòng tenant giống hệt (không lên phiên bản, không lịch sử)", ($r['sale_setting']['settings_via'] ?? '') === 'admin/settings'
+        && in_array('/api/v1/m/pos/admin/settings', $api->calls, true) && $r['sale_setting']['same'] === 3 && (int) $ss('TGS|pos')['version'] === 1 && $hist('sale_setting') === $h0, wp_json_encode($r));
+}
+$check('đi đường admin/settings vẫn không lưu khoá ngoài danh sách an toàn', !isset(json_decode($ss('TGS|pos')['payload'], true)['values']['cashShortReason']));
+$F['err'] = ['ss_read_500'];
+$api->calls = [];
+$r = $run(['kinds' => ['sale_setting']]);
+$check('lệnh hẹp lỗi 500 → KHÔNG lùi (không gọi admin/settings), giữ dòng tenant, báo lỗi một phần', !in_array('/api/v1/m/pos/admin/settings', $api->calls, true)
+    && ($r['sale_setting']['partial']['pos'] ?? '') === 'http_500' && (int) $ss('TGS|pos')['is_deleted'] === 0 && (int) $ss('TGS|pos')['return_days'] === 3, wp_json_encode($r));
+$F['err'] = [];
 $F['ss']['pos']['values']['returnDays'] = 5;
 $run(['kinds' => ['sale_setting']]);
 $check('đổi hạn trả 3 → 5 → phiên bản 2, có lịch sử update', (int) $ss('TGS|pos')['version'] === 2 && (int) $ss('TGS|pos')['return_days'] === 5 && $hist('sale_setting') === $h0 + 1 && $M::return_policy('GT1', 'TGS')['days'] === 5);
@@ -352,9 +381,9 @@ $check('kế toán sửa đúng → dòng chờ thành bị thay', count($holds(
 $F['err'] = ['gift:GT2'];
 $r = $run(['kinds' => ['sale_setting']]);
 $check('đọc kho quà GT2 lỗi → dòng GT2 giữ nguyên (không xoá mềm), báo lỗi một phần; nhóm khác vẫn chạy', (int) $ss('TGS|gift:GT2')['is_deleted'] === 0 && ($r['sale_setting']['partial']['gift:GT2'] ?? '') === 'http_500' && $r['sale_setting']['same'] === 2, wp_json_encode($r));
-$F['err'] = ['ss_pos'];
+$F['err'] = ['ss_read_404', 'ss_pos'];
 $r = $run(['kinds' => ['sale_setting']]);
-$check('admin/settings bị từ chối (403) → dòng tenant giữ nguyên, kho quà vẫn kéo', (int) $ss('TGS|pos')['is_deleted'] === 0 && (int) $ss('TGS|pos')['return_days'] === 5 && ($r['sale_setting']['partial']['pos'] ?? '') === 'http_403');
+$check('lệnh hẹp 404 và admin/settings bị từ chối (403) → giữ bản cũ: dòng tenant giữ nguyên, kho quà vẫn kéo', (int) $ss('TGS|pos')['is_deleted'] === 0 && (int) $ss('TGS|pos')['return_days'] === 5 && ($r['sale_setting']['partial']['pos'] ?? '') === 'http_403');
 $F['err'] = [];
 $keep_ss = $F['ss']; $F['ss'] = null;
 $r = $run(['kinds' => ['sale_setting']]);
