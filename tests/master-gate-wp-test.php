@@ -175,14 +175,24 @@ if ($strict) {
 
 if ($strict) {
     // -------------------------------------------------------------------------------------------- 5. duyệt / bỏ qua
+    $ev = [];
+    $on_ev = static function ($e) use (&$ev) { $ev[] = $e; };
+    add_action('tgs_acc_hold_approved', $on_ev);
     $a = $G::approve((int) $h3[0]['id'], 1);
     $check('duyệt price-jump → ghi 10.000.000', !is_wp_error($a) && $price('G4A-T3') === 10000000.0 && $holds('G4A-T3')[0]['status'] === 'approved');
+    // [2026-12-23 Nguyễn Văn Thủy] G4b câu 3 — duyệt phát sự kiện: ai, lúc nào, mã dòng chờ, cũ → mới (đóng góp)
+    $e0 = $ev[0] ?? [];
+    $pc = $e0 ? array_values(array_diff(array_keys((array) $e0['after']), ['updated_at'])) : [];
+    $check('duyệt → sự kiện tgs_acc_hold_approved đủ: mã dòng chờ, người duyệt, lúc, cũ 100.000 → mới 10.000.000', count($ev) === 1 && $e0['hold_id'] === (int) $h3[0]['id'] && $e0['user_id'] === 1 && $e0['at'] !== '' && $e0['rule'] === 'price-jump'
+        && $pc && (float) $e0['before'][$pc[0]] === 100000.0 && (float) $e0['after'][$pc[0]] === 10000000.0, wp_json_encode($e0));
     $i = $G::ignore((int) $h2[0]['id'], 1);
     $check('bỏ qua price-to-zero → không ghi', !is_wp_error($i) && $price('G4A-T2') === 100000.0 && $holds('G4A-T2')[0]['status'] === 'ignored');
     $bad = $G::approve((int) $h4[0]['id'], 1);
     $check('duyệt dòng dữ liệu hỏng (ĐVT rỗng) → từ chối 422, bản cũ giữ', is_wp_error($bad) && ($bad->get_error_data()['status'] ?? 0) === 422 && $prod('G4A-T4')['global_product_unit'] === 'Hộp');
     $twice = $G::approve((int) $h3[0]['id'], 1);
     $check('duyệt lại dòng đã duyệt → 409', is_wp_error($twice) && ($twice->get_error_data()['status'] ?? 0) === 409);
+    $check('bỏ qua / duyệt hỏng / duyệt lại → không phát sự kiện duyệt', count($ev) === 1);
+    remove_action('tgs_acc_hold_approved', $on_ev);
     $n = count($holds());
     $sync();
     $check('kéo lại sau duyệt / bỏ qua: giá đã duyệt giữ, giá đã bỏ qua vẫn không ghi, không thêm dòng', $price('G4A-T3') === 10000000.0 && $price('G4A-T2') === 100000.0 && count($holds()) === $n && $holds('G4A-T2')[0]['status'] === 'ignored');

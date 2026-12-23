@@ -543,6 +543,8 @@ class TGS_Acc_Master_Gate
         // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
         $pk = $wpdb->get_row($wpdb->prepare("SELECT * FROM {$T} WHERE {$cond} LIMIT 1", ...array_values($where)), ARRAY_A);
         $now = current_time('mysql');
+        // [2026-12-23 Nguyễn Văn Thủy] G4b câu 3 — chụp giá trị đang có của đúng các cột sắp ghi (cũ → mới cho nhật ký duyệt) (đóng góp)
+        $before = $pk ? array_intersect_key($pk, $t['set']) : null;
         if ($pk) {
             $ok = $wpdb->update($T, $t['set'] + ['updated_at' => $now], $where);
         } elseif (!empty($t['insert']) && is_array($t['insert'])) {
@@ -554,6 +556,15 @@ class TGS_Acc_Master_Gate
             return new WP_Error('tgs_acc_hold_write', 'Ghi không được: ' . $wpdb->last_error, ['status' => 500]);
         }
         $wpdb->update(self::table(), ['status' => self::ST_APPROVED, 'decided_at' => $now, 'decided_by' => (int) $user_id], ['id' => (int) $id]);
+        /**
+         * Đã duyệt một dòng chờ (giá / thuế / ĐVT / trạng thái bán / định nghĩa): ai, lúc nào, mã dòng chờ, cũ → mới.
+         * Bảng lịch sử dữ liệu chủ (G4b) nghe để ghi thêm một dòng; dòng chờ vẫn giữ decided_by / decided_at.
+         */
+        do_action('tgs_acc_hold_approved', [
+            'hold_id' => (int) $id, 'kind' => (string) $r['kind'], 'ref_key' => (string) $r['ref_key'], 'sku' => (string) $r['sku'], 'field' => (string) $r['field'],
+            'rule' => (string) $r['rule'], 'table' => (string) $t['table'], 'where' => $where, 'before' => $before,
+            'after' => $pk ? $t['set'] : $t['insert'] + $t['set'], 'user_id' => (int) $user_id, 'at' => $now,
+        ]);
         do_action('tgs_cache_table_changed', (string) $t['table']);
         if (class_exists('TGS_POS_Price_List')) {
             TGS_POS_Price_List::flush_cache();
