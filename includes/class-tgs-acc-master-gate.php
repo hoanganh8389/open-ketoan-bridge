@@ -17,13 +17,17 @@
  *   unit-ratio            tỉ lệ quy đổi không phải số dương hữu hạn                      → chặn, KHÔNG duyệt được
  *   mass-stop-sale        một trang kéo về tắt bán ≥ MASS_STOP_SALE mã đang bán           → chờ duyệt (từng mã)
  *
- * NGƯỠNG LÀ ĐỀ XUẤT, CHỜ ANH HOÀNG CHỐT: PRICE_JUMP_PCT = 50, MASS_STOP_SALE = 50, TAX_CHANGE_HOLD = true. Đổi không cần sửa mã:
- *   define('TGS_ACC_MASTER_PRICE_JUMP_PCT', 50);   define('TGS_ACC_MASTER_MASS_STOP_SALE', 50);
+ * NGƯỠNG: đổi ở màn Cổng kế toán → tab "Cổng kiểm" (site option mạng SETTINGS_OPTION, chỉ quản trị mạng, có nhật ký đổi). Mặc định
+ * PRICE_JUMP_PCT = 50 (chế độ "pct"; chế độ "x10" chỉ bắt ×10 / ÷10 trở lên), MASS_STOP_SALE = 50, TAX_CHANGE_HOLD = true.
+ * Hằng wp-config THẮNG option (màn hiện "khoá bởi wp-config"): TGS_ACC_STRICT_MASTER, TGS_ACC_MASTER_PRICE_JUMP_PCT,
+ * TGS_ACC_MASTER_PRICE_MODE, TGS_ACC_MASTER_MASS_STOP_SALE, TGS_ACC_MASTER_TAX_CHANGE_HOLD, TGS_ACC_MASTER_TAX_FILL_EMPTY.
+ * KHÔNG đặt ngưỡng ở open-ketoan: cổng chống chính dữ liệu kế toán sai / bị chiếm quyền, nên kế toán không được nới ngưỡng.
  *
- * Thuế: cổng thuế viết sẵn + có test, nhưng TGS_Acc_Catalog_Sync::SYNC_TAX VẪN TẮT (Q5: chỉ bật khi lệch thuế = 0).
+ * Thuế: TGS_Acc_Catalog_Sync::SYNC_TAX VẪN TẮT (Q5). Riêng chế độ "điền thuế cho mã WP đang trống" (tax_fill_empty, mặc định BẬT,
+ * anh Hoàng chốt 23/12) ghi thuế kế toán cho mã chưa khai thuế bên WP (gồm mã mới), vẫn qua cổng; mã đã khai không đụng.
  *
- * Công tắc lùi nhanh (wp-config): define('TGS_ACC_STRICT_MASTER', false) → cổng chỉ ghi nhật ký (trạng thái `logged`), vẫn ghi
- * đè như trước G4a. Không có hằng = bật cổng.
+ * Công tắc lùi nhanh: ô "Bật cổng" trên màn, hoặc define('TGS_ACC_STRICT_MASTER', false) → cổng chỉ ghi nhật ký (`logged`),
+ * vẫn ghi đè như trước G4a.
  *
  * P-0 ý 4: lớp này chỉ nằm ở bridge. Tắt bridge thì không có cổng, tsm nhập tay như cũ (không lớp dưới nào gọi lên đây).
  *
@@ -65,6 +69,24 @@ class TGS_Acc_Master_Gate
     /** Luật "dữ liệu hỏng": không cho duyệt (duyệt = ghi giá trị hỏng), chỉ bỏ qua; kế toán sửa rồi kéo lại. */
     const REJECT_ONLY = [self::R_PRICE_RANGE, self::R_PRICE_INT, self::R_TAX_SET, self::R_UNIT_EMPTY, self::R_UNIT_RATIO];
 
+    const SETTINGS_OPTION = 'tgs_acc_master_gate_settings';
+    const SETTINGS_LOG = 'tgs_acc_master_gate_settings_log';
+    const SETTINGS_LOG_KEEP = 100;
+    /** Khoảng cho phép khi lưu từ màn. */
+    const PRICE_JUMP_MIN = 5;
+    const PRICE_JUMP_MAX = 500;
+    const MASS_STOP_MIN = 1;
+    const MASS_STOP_MAX = 100000;
+    /** Ô cài đặt → [hằng wp-config thắng, mặc định]. */
+    const SETTINGS = [
+        'strict'          => ['TGS_ACC_STRICT_MASTER', true],
+        'price_mode'      => ['TGS_ACC_MASTER_PRICE_MODE', 'pct'],
+        'price_jump_pct'  => ['TGS_ACC_MASTER_PRICE_JUMP_PCT', self::PRICE_JUMP_PCT],
+        'mass_stop_sale'  => ['TGS_ACC_MASTER_MASS_STOP_SALE', self::MASS_STOP_SALE],
+        'tax_change_hold' => ['TGS_ACC_MASTER_TAX_CHANGE_HOLD', self::TAX_CHANGE_HOLD],
+        'tax_fill_empty'  => ['TGS_ACC_MASTER_TAX_FILL_EMPTY', true],
+    ];
+
     const ST_PENDING = 'pending';
     const ST_APPROVED = 'approved';
     const ST_IGNORED = 'ignored';
@@ -87,22 +109,143 @@ class TGS_Acc_Master_Gate
 
     // ------------------------------------------------------------------------------------------------ cấu hình
 
-    /** Cổng bật (chặn + hàng chờ)? Hằng TGS_ACC_STRICT_MASTER = false → chỉ ghi nhật ký. */
+    /** Giá trị hiệu lực của một ô: hằng wp-config → option mạng → mặc định. Đọc mỗi lần gọi (đổi ngưỡng có hiệu lực ngay lượt kéo kế). */
+    public static function setting($key)
+    {
+        [$const, $default] = self::SETTINGS[$key];
+        if (defined($const)) {
+            $v = constant($const);
+        } else {
+            $opt = get_site_option(self::SETTINGS_OPTION, []);
+            $v = is_array($opt) && array_key_exists($key, $opt) ? $opt[$key] : $default;
+        }
+        return self::coerce($key, $v, $default);
+    }
+
+    private static function coerce($key, $v, $default)
+    {
+        switch ($key) {
+            case 'price_mode':
+                return in_array($v, ['pct', 'x10'], true) ? $v : $default;
+            case 'price_jump_pct':
+                return is_numeric($v) && (float) $v > 0 ? (float) $v : (float) $default;
+            case 'mass_stop_sale':
+                return is_numeric($v) && (int) $v > 0 ? (int) $v : (int) $default;
+            default:
+                return (bool) $v;
+        }
+    }
+
+    /** Mọi ô: ['values' => [ô => giá trị], 'locked' => [ô => tên hằng], 'limits' => …] — màn cài đặt đọc. */
+    public static function settings()
+    {
+        $values = [];
+        $locked = [];
+        foreach (self::SETTINGS as $k => [$const, $d]) {
+            $values[$k] = self::setting($k);
+            if (defined($const)) {
+                $locked[$k] = $const;
+            }
+        }
+        return ['values' => $values, 'locked' => $locked, 'limits' => ['price_jump_pct' => [self::PRICE_JUMP_MIN, self::PRICE_JUMP_MAX], 'mass_stop_sale' => [self::MASS_STOP_MIN, self::MASS_STOP_MAX]]];
+    }
+
+    /**
+     * Lưu ô cài đặt (option mạng). Ô bị hằng wp-config khoá → từ chối. Ngoài khoảng → từ chối cả lượt (không lưu nửa vời).
+     * Mỗi lượt đổi ghi nhật ký: ai, lúc nào, cũ → mới.
+     * @return array|WP_Error ['values' => …, 'changed' => [ô => [cũ, mới]]]
+     */
+    public static function save_settings(array $in, $user_id = 0)
+    {
+        $opt = get_site_option(self::SETTINGS_OPTION, []);
+        $opt = is_array($opt) ? $opt : [];
+        $next = $opt;
+        foreach ($in as $k => $raw) {
+            if (!isset(self::SETTINGS[$k])) {
+                continue;
+            }
+            $const = self::SETTINGS[$k][0];
+            if (defined($const)) {
+                return new WP_Error('tgs_acc_gate_locked', "Ô {$k} đang khoá bởi hằng {$const} trong wp-config.php — sửa ở đó.", ['status' => 409]);
+            }
+            switch ($k) {
+                case 'price_mode':
+                    if (!in_array($raw, ['pct', 'x10'], true)) {
+                        return new WP_Error('tgs_acc_gate_range', 'Chế độ ngưỡng giá chỉ nhận pct hoặc x10.', ['status' => 422]);
+                    }
+                    $next[$k] = $raw;
+                    break;
+                case 'price_jump_pct':
+                    if (!is_numeric($raw) || (float) $raw < self::PRICE_JUMP_MIN || (float) $raw > self::PRICE_JUMP_MAX) {
+                        return new WP_Error('tgs_acc_gate_range', 'Ngưỡng đổi giá phải trong ' . self::PRICE_JUMP_MIN . '–' . self::PRICE_JUMP_MAX . ' %.', ['status' => 422]);
+                    }
+                    $next[$k] = (float) $raw;
+                    break;
+                case 'mass_stop_sale':
+                    if (!is_numeric($raw) || (int) $raw != $raw || (int) $raw < self::MASS_STOP_MIN || (int) $raw > self::MASS_STOP_MAX) {
+                        return new WP_Error('tgs_acc_gate_range', 'Ngưỡng tắt bán hàng loạt phải là số nguyên ' . self::MASS_STOP_MIN . '–' . self::MASS_STOP_MAX . '.', ['status' => 422]);
+                    }
+                    $next[$k] = (int) $raw;
+                    break;
+                default:
+                    $next[$k] = in_array($raw, [true, 1, '1', 'true', 'on'], true);
+            }
+        }
+        $changed = [];
+        foreach (self::SETTINGS as $k => [$c, $d]) {
+            $old = self::coerce($k, array_key_exists($k, $opt) ? $opt[$k] : $d, $d);
+            $new = self::coerce($k, array_key_exists($k, $next) ? $next[$k] : $d, $d);
+            if ($old !== $new) {
+                $changed[$k] = [$old, $new];
+            }
+        }
+        if ($changed) {
+            update_site_option(self::SETTINGS_OPTION, $next);
+            $u = $user_id ? get_userdata((int) $user_id) : null;
+            $log = get_site_option(self::SETTINGS_LOG, []);
+            $log = is_array($log) ? $log : [];
+            array_unshift($log, ['at' => current_time('mysql'), 'user_id' => (int) $user_id, 'user' => $u ? (string) $u->user_login : '', 'changed' => $changed]);
+            update_site_option(self::SETTINGS_LOG, array_slice($log, 0, self::SETTINGS_LOG_KEEP));
+        }
+        return ['values' => self::settings()['values'], 'changed' => $changed];
+    }
+
+    public static function settings_log()
+    {
+        $log = get_site_option(self::SETTINGS_LOG, []);
+        return is_array($log) ? $log : [];
+    }
+
+    /** Cổng bật (chặn + hàng chờ)? Tắt → chỉ ghi nhật ký. */
     public static function strict()
     {
-        return !defined('TGS_ACC_STRICT_MASTER') || (bool) TGS_ACC_STRICT_MASTER;
+        return (bool) self::setting('strict');
+    }
+
+    public static function price_mode()
+    {
+        return (string) self::setting('price_mode');
     }
 
     public static function price_jump_pct()
     {
-        $v = defined('TGS_ACC_MASTER_PRICE_JUMP_PCT') ? (float) TGS_ACC_MASTER_PRICE_JUMP_PCT : (float) self::PRICE_JUMP_PCT;
-        return $v > 0 ? $v : (float) self::PRICE_JUMP_PCT;
+        return (float) self::setting('price_jump_pct');
     }
 
     public static function mass_stop_sale()
     {
-        $v = defined('TGS_ACC_MASTER_MASS_STOP_SALE') ? (int) TGS_ACC_MASTER_MASS_STOP_SALE : self::MASS_STOP_SALE;
-        return $v > 0 ? $v : self::MASS_STOP_SALE;
+        return (int) self::setting('mass_stop_sale');
+    }
+
+    public static function tax_change_hold()
+    {
+        return (bool) self::setting('tax_change_hold');
+    }
+
+    /** Điền thuế kế toán cho mã WP đang trống thuế (kể cả mã mới) dù SYNC_TAX tắt. */
+    public static function tax_fill_empty()
+    {
+        return (bool) self::setting('tax_fill_empty');
     }
 
     public static function table()
@@ -171,10 +314,16 @@ class TGS_Acc_Master_Gate
             if ($n == 0.0) {
                 return self::R_PRICE_ZERO;
             }
-            $j = self::price_jump_pct() / 100;
             $r = $n / $o;
-            if ($r > 1 + $j || $r < 1 - $j) {
-                return self::R_PRICE_JUMP;
+            if (self::price_mode() === 'x10') {
+                if ($r >= 10 || $r <= 0.1) {
+                    return self::R_PRICE_JUMP;
+                }
+            } else {
+                $j = self::price_jump_pct() / 100;
+                if ($r > 1 + $j || $r < 1 - $j) {
+                    return self::R_PRICE_JUMP;
+                }
             }
         }
         return null;
@@ -185,7 +334,7 @@ class TGS_Acc_Master_Gate
     {
         $o = ($old === null || $old === '') ? null : (float) $old;
         if ($new === null || $new === '') {
-            return self::TAX_CHANGE_HOLD && $o !== null ? self::R_TAX_CHANGE : null;
+            return self::tax_change_hold() && $o !== null ? self::R_TAX_CHANGE : null;
         }
         if (!is_numeric($new)) {
             return self::R_TAX_SET;
@@ -201,7 +350,7 @@ class TGS_Acc_Master_Gate
         if (!$ok) {
             return self::R_TAX_SET;
         }
-        if (self::TAX_CHANGE_HOLD && $o !== null && abs($o - $n) >= 0.0005) {
+        if (self::tax_change_hold() && $o !== null && abs($o - $n) >= 0.0005) {
             return self::R_TAX_CHANGE;
         }
         return null;
@@ -435,7 +584,20 @@ class TGS_Acc_Master_Gate
         foreach (['list', 'approve', 'ignore'] as $a) {
             add_action('wp_ajax_tgs_acc_hold_' . $a, [__CLASS__, 'ajax_' . $a]);
         }
+        add_action('wp_ajax_tgs_acc_gate_settings', [__CLASS__, 'ajax_settings']);
+        add_action('wp_ajax_tgs_acc_gate_settings_save', [__CLASS__, 'ajax_settings_save']);
         add_action('rest_api_init', [__CLASS__, 'routes']);
+        add_action('admin_enqueue_scripts', [__CLASS__, 'enqueue'], 31);
+    }
+
+    /** JS tab "Cổng kiểm" — chỉ trang Cổng kế toán, chỉ quản trị mạng (dùng chung TaccRunner + tgsAccBridge của trang). */
+    public static function enqueue()
+    {
+        if (($_GET['page'] ?? '') !== 'tgs-shop-management' || ($_GET['view'] ?? '') !== TGS_Acc_Admin::VIEW || !self::can_decide()) {
+            return;
+        }
+        $f = TGS_ACC_BRIDGE_PATH . 'assets/cong-kiem.js';
+        wp_enqueue_script('tgs-acc-cong-kiem', plugins_url('assets/cong-kiem.js', TGS_ACC_BRIDGE_PATH . 'open-ketoan-bridge.php'), ['tgs-acc-runner'], file_exists($f) ? (string) filemtime($f) : TGS_ACC_BRIDGE_VERSION, true);
     }
 
     /** Quyền: bảng chờ là của cả mạng (bảng danh mục global) → quản trị mạng (như nút kéo danh mục). */
@@ -457,6 +619,25 @@ class TGS_Acc_Master_Gate
         self::guard();
         $status = sanitize_key($_REQUEST['status'] ?? self::ST_PENDING);
         wp_send_json_success(['rows' => self::rows($status, (int) ($_REQUEST['limit'] ?? 100)), 'pending' => self::count_pending(), 'strict' => self::strict()]);
+    }
+
+    public static function ajax_settings()
+    {
+        self::guard();
+        wp_send_json_success(self::settings() + ['log' => array_slice(self::settings_log(), 0, 20), 'pending' => self::count_pending()]);
+    }
+
+    public static function ajax_settings_save()
+    {
+        self::guard();
+        $in = [];
+        foreach (array_keys(self::SETTINGS) as $k) {
+            if (isset($_POST[$k])) {
+                $in[$k] = sanitize_text_field(wp_unslash($_POST[$k]));
+            }
+        }
+        $r = self::save_settings($in, get_current_user_id());
+        is_wp_error($r) ? wp_send_json_error(['message' => $r->get_error_message(), 'code' => $r->get_error_code()], (int) ($r->get_error_data()['status'] ?? 400)) : wp_send_json_success($r + ['message' => $r['changed'] ? 'Đã lưu, có hiệu lực từ lượt kéo kế.' : 'Không có gì đổi.']);
     }
 
     public static function ajax_approve()

@@ -37,7 +37,8 @@ Chạy **chỉ SELECT** trên CSDL WP của site Local `thegioisua` (đang chạ
 | 1.021 mã của D19, so thuế WP hôm nay với thuế kế toán ngày 29/10 | **1.020 khớp hẳn** (962 → 5 %, 58 → 10 %); **1 mã** WP ghi 0 % + cờ KCT trong khi tệp 29/10 ghi kế toán 0 — theo định nghĩa trên là lệch `0 → KCT` nếu kế toán đúng là 0 % (tệp cũ có thể đã gộp KCT vào 0: cần xem). Phía WP đã sửa theo kế toán (đúng D19). Ngoài 1.021 mã, so với bản dump 29/10 chỉ có thêm 1 mã đổi 0 → 8 % |
 | Phân bố thuế WP (7.967 mã còn hiệu lực) | 8 %: 6.605 · 5 %: 962 · 10 %: 58 · KCT: 1 · **chưa khai: 341** |
 | 341 mã chưa khai | tạo từ 27/11 đến 21/12 — là mã **bridge kéo từ kế toán về**; vì `SYNC_TAX` tắt nên bridge không bao giờ ghi thuế cho mã mới → mỗi mã mới kéo về đều "chưa khai" bên WP. 312 / 341 mã có giá bán |
-| Quà `Q…` | 4 mã, WP ghi 8 % (chú thích 449 nói kế toán ghi 10 % cho quà) — cần đối chiếu |
+| Quà `Q…` | 4 mã, WP ghi 8 % (chú thích 449 nói kế toán ghi 10 % cho quà) — cần đối chiếu: `Q00690016`, `Q00690017`, `Q00690018`, `Q00690020` (quà Abbott). **Chỉ liệt kê, không sửa** (anh Hoàng chốt 23/12) |
+| Mã KCT | `161469001` (Rong biển GIM BAB GIM): WP 0 % + cờ KCT, tệp 29/10 ghi kế toán 0. **Chỉ liệt kê, không sửa** |
 
 **Kết luận:**
 - Lệch kiểu D19 (WP 8 % hết, kế toán khai khác) **đã hết** ở bản WP local.
@@ -62,7 +63,20 @@ Trước khi ghi đè giá / thuế / ĐVT / trạng thái bán, giá trị **đ
 | `unit-ratio` | tỉ lệ quy đổi không phải số dương hữu hạn | Không |
 | `mass-stop-sale` | một trang kéo về tắt bán (ngừng / chỉ nhập) **≥ 50 mã** đang bán | Có (từng mã) |
 
-**Ngưỡng là đề xuất, chờ anh Hoàng chốt** (đổi bằng hằng wp-config, không sửa mã): `TGS_ACC_MASTER_PRICE_JUMP_PCT` (50), `TGS_ACC_MASTER_MASS_STOP_SALE` (50); `TAX_CHANGE_HOLD = true` (mọi lần đổi thuế đã khai đều chờ duyệt).
+**Ngưỡng có màn cài đặt** (anh Hoàng chốt 23/12): trang Cổng kế toán → tab **"Cổng kiểm dữ liệu chủ"** (chỉ quản trị mạng). Lưu ở site option mạng `tgs_acc_master_gate_settings`, có nonce, kiểm khoảng; mỗi lần đổi ghi nhật ký (ai, lúc nào, cũ → mới; giữ 100 lần gần nhất, option `tgs_acc_master_gate_settings_log`). Đổi có hiệu lực từ lượt kéo kế (đọc lại mỗi lần, không đệm).
+
+| Ô | Mặc định | Khoảng | Hằng wp-config (thắng option; màn hiện "khoá bởi wp-config") |
+|---|---|---|---|
+| Bật cổng | bật | – | `TGS_ACC_STRICT_MASTER` |
+| Cách bắt giá đổi bất thường | theo % | `pct` / `x10` (chỉ ×10 / ÷10 trở lên) | `TGS_ACC_MASTER_PRICE_MODE` |
+| Ngưỡng đổi giá | 50 % | 5–500 % | `TGS_ACC_MASTER_PRICE_JUMP_PCT` |
+| Ngưỡng tắt bán hàng loạt | 50 mã / trang | 1–100.000 | `TGS_ACC_MASTER_MASS_STOP_SALE` |
+| Đổi thuế đã khai phải duyệt | bật | – | `TGS_ACC_MASTER_TAX_CHANGE_HOLD` |
+| Điền thuế cho mã WP chưa khai | **bật** | – | `TGS_ACC_MASTER_TAX_FILL_EMPTY` |
+
+**Vì sao ngưỡng KHÔNG đặt ở open-ketoan:** cổng dùng để chống chính dữ liệu kế toán sai hoặc kế toán bị chiếm quyền. Nếu ngưỡng nằm ở kế toán, kẻ chiếm được kế toán nới ngưỡng rồi đẩy giá 0 / thuế lạ qua cổng. Ngưỡng vì vậy chỉ ở WP, chỉ quản trị mạng đổi.
+
+**Điền thuế cho mã WP chưa khai** (anh Hoàng chốt 23/12, ô mặc định bật): `SYNC_TAX` chung vẫn tắt, nhưng mã WP đang trống thuế (không số, không cờ KCT) — gồm mã mới kéo về sau này — lấy thuế suất kế toán, vẫn qua cổng (thuế ngoài {0,5,8,10} → hàng chờ, không ghi). Mã đã khai không đụng. Nhắm tới 341 mã chưa khai ở §1. **Sau khi bật trên UAT phải chạy `wp tgs-acc tax-diff`** để xem nhóm `wp-chua-khai` về 0 và nhóm còn lại.
 
 **Thuế:** cổng thuế viết sẵn + có test, nhưng `SYNC_TAX` **vẫn tắt** (Q5).
 
@@ -72,9 +86,9 @@ Trước khi ghi đè giá / thuế / ĐVT / trạng thái bán, giá trị **đ
 - WP-CLI: `wp tgs-acc hold list [--status=pending|approved|ignored|superseded|logged|all] [--format=json]`, `wp tgs-acc hold approve <id>`, `wp tgs-acc hold ignore <id>`.
 - AJAX (nonce `tgs_acc_bridge` + quyền): `tgs_acc_hold_list`, `tgs_acc_hold_approve`, `tgs_acc_hold_ignore`.
 - REST chỉ đọc: `GET /wp-json/tgs-acc/v1/master-hold?status=pending`.
-- **Còn mở:** tab giao diện trong trang Cổng kế toán (JS) chưa làm — hiện duyệt bằng WP-CLI / AJAX.
+- Màn: cùng tab "Cổng kiểm dữ liệu chủ" có bảng hàng chờ (lọc theo trạng thái, nút Duyệt / Bỏ qua; dòng dữ liệu hỏng chỉ có Bỏ qua). JS `assets/cong-kiem.js`, dùng lại AJAX trên.
 
-**Công tắc lùi nhanh:** `define('TGS_ACC_STRICT_MASTER', false);` → cổng chỉ ghi nhật ký (dòng `logged`), vẫn ghi đè như trước G4a.
+**Công tắc lùi nhanh:** bỏ ô "Bật cổng" trên màn, hoặc `define('TGS_ACC_STRICT_MASTER', false);` → cổng chỉ ghi nhật ký (dòng `logged`), vẫn ghi đè như trước G4a.
 
 **P-0 ý 4:** cổng chỉ ở bridge. Tắt bridge → không có cổng, tsm nhập tay như cũ (test `master-gate-bridge-off-wp-test.php`).
 
@@ -84,20 +98,22 @@ Chạy trên WP multisite thử (bản sao riêng của môi trường `pos-ci-�
 
 | Lệnh | Kết quả |
 |---|---|
-| `wp eval-file tests/master-gate-wp-test.php` (cổng bật) | ĐẠT 50/50 |
-| `wp --exec="define('TGS_ACC_STRICT_MASTER', false);" eval-file tests/master-gate-wp-test.php` | ĐẠT 26/26 |
+| `wp eval-file tests/master-gate-wp-test.php` (cổng bật; gồm lưu ngưỡng, ngưỡng có hiệu lực lượt kéo kế, chế độ ×10, điền thuế mã trống, AJAX cài đặt, màn) | ĐẠT 73/73 |
+| `wp --exec="define('TGS_ACC_STRICT_MASTER', false);" eval-file tests/master-gate-wp-test.php` | ĐẠT 28/28 |
+| `wp --exec="define('TGS_ACC_MASTER_PRICE_JUMP_PCT', 30); define('TGS_ACC_MASTER_TAX_FILL_EMPTY', false);" eval-file tests/master-gate-locked-wp-test.php` (wp-config thắng) | ĐẠT 5/5 |
 | `wp --skip-plugins=open-ketoan-bridge eval-file tests/master-gate-bridge-off-wp-test.php` | ĐẠT 4/4 |
 | `wp tgs-acc hold list / approve / ignore` (tay) | đúng: duyệt dòng hỏng bị từ chối, duyệt dòng đổi bất thường ghi, bỏ qua không ghi |
 | `tests/switch-wp-test.php` (hồi quy kéo danh mục) | 43 đạt / 3 sai — **giống hệt main** trên cùng môi trường (3 ca cần dữ liệu giá mà môi trường thử không có) |
 | Các test thuần `tests/*-test.php` | đạt hết (i3 / pause-cli / sc2 / trace cần `sys_temp_dir` ghi được) |
 
-## 4. Chờ anh Hoàng chốt
+## 4. Đã chốt (anh Hoàng, 23/12/2026)
 
-1. Ngưỡng giá ±50 % (`TGS_ACC_MASTER_PRICE_JUMP_PCT`) — hay chỉ bắt ×10 / ÷10 trở lên?
-2. Ngưỡng tắt bán hàng loạt 50 mã / trang (`TGS_ACC_MASTER_MASS_STOP_SALE`).
-3. Mọi lần đổi thuế đã khai đều chờ duyệt (`TAX_CHANGE_HOLD`) — hay chỉ đổi khác 0/5/8/10?
-4. Ai duyệt: hiện là quản trị mạng (`manage_network_options`). Có cần mở cho quản trị shop (bảng là của cả mạng nên đề xuất không)?
-5. 341 mã WP chưa khai thuế: sửa bằng nhập tay ở tsm, hay bật `SYNC_TAX` cho riêng nhóm "WP chưa khai, kế toán đã khai" (luật `null → mức` đã cho qua cổng)?
+1. Ngưỡng: có màn cài đặt (option mạng), hằng wp-config thắng — §2.
+2. Người duyệt: chỉ quản trị mạng.
+3. 341 mã chưa khai: bật kéo thuế riêng cho mã chưa khai (ô "Điền thuế cho mã WP chưa khai", mặc định bật).
+4. 4 mã quà Q + 1 mã KCT: chỉ liệt kê (§1), không sửa.
+
+Còn để anh xem khi thử: mặc định 50 % / 50 mã có hợp không (đổi được ngay trên màn).
 
 ## 5. Khảo sát cho G4b (chưa làm)
 

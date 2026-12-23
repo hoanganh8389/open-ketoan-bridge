@@ -783,8 +783,14 @@ class TGS_Acc_Catalog_Sync
                 $row['global_product_send_tax'] = ($send && $row['global_product_variant'] !== 'internal') ? 1 : 0;
             }
         }
-        if (self::SYNC_TAX && isset($p['taxRate']) && $p['taxRate'] !== null) {
-            $this->tax_into($row, (string) $p['sku'], $p['taxRate'], $cur);
+        if (isset($p['taxRate']) && $p['taxRate'] !== null) {
+            if (self::SYNC_TAX) {
+                $this->tax_into($row, (string) $p['sku'], $p['taxRate'], $cur);
+            } elseif (TGS_Acc_Master_Gate::tax_fill_empty() && self::tax_empty($cur)) {
+                // [2026-12-23 Nguyễn Văn Thủy] G4a — anh Hoàng chốt 23/12: SYNC_TAX tắt nhưng mã WP CHƯA khai thuế (gồm mã mới) thì lấy thuế
+                // kế toán, vẫn qua cổng (thuế ngoài {0,5,8,10} → hàng chờ). Mã đã khai (có số hoặc cờ KCT) không đụng (đóng góp)
+                $this->tax_into($row, (string) $p['sku'], $p['taxRate'], $cur);
+            }
         }
         $group = (string) ($p['groupCode'] ?? '');
         $cat = $group !== '' ? $this->ensure_cat($group) : null;
@@ -822,6 +828,12 @@ class TGS_Acc_Catalog_Sync
             $this->gate()->clear('product', $sku, 'global_product_tax');
         }
         $row['global_product_tax'] = is_numeric($rate) ? (float) $rate : null;
+    }
+
+    /** Mã chưa khai thuế bên WP: mã mới, hoặc thuế trống và không cờ KCT. */
+    private static function tax_empty($cur)
+    {
+        return !$cur || ((($cur['global_product_tax'] ?? null) === null || (string) $cur['global_product_tax'] === '') && !(int) ($cur['global_product_is_kct'] ?? 0));
     }
 
     /** Bảng gốc của một SKU: thay cả bộ (đơn vị không còn → xoá mềm). */

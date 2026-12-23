@@ -15,9 +15,6 @@ if (!preg_match('/(\.local|127\.0\.0\.1|localhost)$/i', (string) parse_url(netwo
     fwrite(STDERR, "Từ chối: chỉ chạy trên WordPress thử.\n");
     exit(1);
 }
-if (!defined('TGS_ACC_MASTER_MASS_STOP_SALE')) {
-    define('TGS_ACC_MASTER_MASS_STOP_SALE', 3); // ngưỡng nhỏ để thử tắt bán hàng loạt bằng ít mã
-}
 $ok = 0; $fail = 0;
 $check = function ($name, $cond, $extra = '') use (&$ok, &$fail) { if ($cond) { $ok++; echo "  ok  {$name}\n"; } else { $fail++; echo "SAI: {$name}" . ($extra !== '' ? " — {$extra}" : '') . "\n"; } };
 
@@ -33,9 +30,10 @@ $strict = $G::strict();
 echo '  ·   cổng: ' . ($strict ? 'BẬT' : 'TẮT (TGS_ACC_STRICT_MASTER=false)') . ', SYNC_TAX=' . ($S::SYNC_TAX ? 'BẬT' : 'tắt') . "\n";
 
 // ------------------------------------------------------------------------------------------------ dựng / dọn
-$opts = [$S::CURSOR, $S::CURSOR_VERSION_OPT, $S::LAST, $S::LOCK, $S::DIRTY, $G::DB_OPTION];
+$opts = [$S::CURSOR, $S::CURSOR_VERSION_OPT, $S::LAST, $S::LOCK, $S::DIRTY, $G::DB_OPTION, $G::SETTINGS_OPTION, $G::SETTINGS_LOG];
 $keep = [];
 foreach ($opts as $o) { $keep[$o] = get_site_option($o, null); }
+delete_site_option($G::SETTINGS_OPTION); // bắt đầu từ mặc định
 $had_table = (bool) $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $H));
 $hold_max = $had_table ? (int) $wpdb->get_var("SELECT COALESCE(MAX(id), 0) FROM {$H}") : 0;
 $own_list = false;
@@ -72,6 +70,10 @@ $seed = function ($sku, $unit = 'Hộp', $price = 100000, $status = '1', $type =
     $wpdb->insert($C, ['price_list_id' => $LID, 'global_product_sku' => $sku, 'convert_unit' => $unit, 'unit_price' => $price, 'convert_from_tgs' => 1, 'convert_to_htsoft' => 1, 'is_default_unit' => 1, 'is_deleted' => 0, 'created_at' => $now, 'updated_at' => $now]);
 };
 foreach (['G4A-T1', 'G4A-T2', 'G4A-T3', 'G4A-T4', 'G4A-T5', 'G4A-T6', 'G4A-T7', 'G4A-T8'] as $s) { $seed($s); }
+$check('mặc định: cổng bật theo hằng/ô, giá theo %, 50 %, 50 mã, đổi thuế phải duyệt, điền thuế mã trống BẬT',
+    $G::price_mode() === 'pct' && $G::price_jump_pct() === 50.0 && $G::mass_stop_sale() === 50 && $G::tax_change_hold() === true && $G::tax_fill_empty() === true);
+$ms = $G::save_settings(['mass_stop_sale' => 3], 1); // ngưỡng nhỏ để thử tắt bán hàng loạt bằng ít mã — đặt qua màn, không qua wp-config
+$check('lưu ngưỡng tắt bán hàng loạt = 3 qua cài đặt', !is_wp_error($ms) && $G::mass_stop_sale() === 3);
 
 $price = function ($sku, $unit = 'Hộp') use ($wpdb, $C, $LID) { $v = $wpdb->get_var($wpdb->prepare("SELECT unit_price FROM {$C} WHERE price_list_id = %d AND global_product_sku = %s AND convert_unit = %s", $LID, $sku, $unit)); return $v === null ? null : (float) $v; };
 $prod = function ($sku) use ($wpdb, $P) { return $wpdb->get_row($wpdb->prepare("SELECT * FROM {$P} WHERE global_product_sku = %s", $sku), ARRAY_A); };
@@ -252,6 +254,113 @@ if ($strict) {
     $check('REST master-hold đăng ký, chỉ GET', isset(rest_get_server()->get_routes()['/tgs-acc/v1/master-hold']) && array_keys(rest_get_server()->get_routes()['/tgs-acc/v1/master-hold'][0]['methods']) === ['GET']);
     remove_filter('wp_die_ajax_handler', $die);
     remove_filter('wp_doing_ajax', '__return_true');
+}
+
+// ------------------------------------------------------------------------------------------------ 10. cài đặt ngưỡng (màn) — chỉ khi cổng bật
+if ($strict) {
+    $before = get_site_option($G::SETTINGS_OPTION);
+    $e1 = $G::save_settings(['price_jump_pct' => 4], 1);
+    $e2 = $G::save_settings(['price_jump_pct' => 501], 1);
+    $e3 = $G::save_settings(['mass_stop_sale' => 0], 1);
+    $e4 = $G::save_settings(['price_mode' => 'x2'], 1);
+    $check('lưu ngưỡng ngoài khoảng (4 %, 501 %, 0 mã, chế độ lạ) → 422, option không đổi', is_wp_error($e1) && is_wp_error($e2) && is_wp_error($e3) && is_wp_error($e4) && ($e1->get_error_data()['status'] ?? 0) === 422 && get_site_option($G::SETTINGS_OPTION) === $before);
+    $sv = $G::save_settings(['price_jump_pct' => 20], 1);
+    $log = $G::settings_log();
+    $check('lưu ngưỡng 20 % → nhật ký: người đổi, lúc, cũ 50 → mới 20', !is_wp_error($sv) && $log && (int) $log[0]['user_id'] === 1 && $log[0]['changed']['price_jump_pct'] === [50.0, 20.0] && !empty($log[0]['at']));
+    $sv2 = $G::save_settings(['price_jump_pct' => 20], 1);
+    $check('lưu lại cùng giá trị → không thêm dòng nhật ký', !is_wp_error($sv2) && !$sv2['changed'] && count($G::settings_log()) === count($log));
+    // ngưỡng mới có hiệu lực ở lượt kéo kế: +30 % bị giữ với ngưỡng 20 %
+    $wpdb->query("UPDATE {$C} SET unit_price = 100000, is_deleted = 0 WHERE global_product_sku = 'G4A-T1' AND price_list_id = {$LID}");
+    $feed['products'] = [];
+    $feed['prices'] = [$PR('G4A-T1', 130000)];
+    $sync();
+    $check('ngưỡng 20 %: giá +30 % ở lượt kéo kế → giữ, chờ duyệt', $price('G4A-T1') === 100000.0 && count(array_filter($holds('G4A-T1', 'pending'), static function ($x) { return $x['rule'] === 'price-jump'; })) === 1);
+    $G::save_settings(['price_mode' => 'x10'], 1);
+    $feed['prices'] = [$PR('G4A-T1', 160000)];
+    $sync();
+    $check('chế độ "chỉ ×10/÷10": +60 % ghi qua, dòng chờ +30 % thành bị thay', $price('G4A-T1') === 160000.0 && !$holds('G4A-T1', 'pending'));
+    $feed['prices'] = [$PR('G4A-T1', 1600000)];
+    $sync();
+    $check('chế độ "chỉ ×10/÷10": ×10 → giữ', $price('G4A-T1') === 160000.0 && count($holds('G4A-T1', 'pending')) === 1);
+    $G::save_settings(['price_mode' => 'pct', 'price_jump_pct' => 50], 1);
+
+    // ------------------------------------------------------------------------------------------------ 11. điền thuế cho mã WP chưa khai
+    $wpdb->query("UPDATE {$P} SET global_product_tax = NULL, global_product_is_kct = 0 WHERE global_product_sku IN ('G4A-T2','G4A-T3')");
+    $wpdb->query("UPDATE {$P} SET global_product_tax = 8, global_product_is_kct = 0 WHERE global_product_sku = 'G4A-T4'");
+    $wpdb->query("UPDATE {$P} SET global_product_tax = NULL, global_product_is_kct = 1 WHERE global_product_sku = 'G4A-T7'");
+    $feed['prices'] = [];
+    $feed['products'] = [
+        $P1('G4A-T2', 'Hộp', ['taxRate' => 5]),
+        $P1('G4A-T3', 'Hộp', ['taxRate' => 7]),
+        $P1('G4A-T4', 'Hộp', ['taxRate' => 5]),
+        $P1('G4A-T7', 'Hộp', ['taxRate' => 10, 'isKct' => true]),
+        $P1('G4A-T10', 'Hộp', ['taxRate' => 10]),
+    ];
+    $hb = count($holds());
+    $sync();
+    $tx = function ($s) use ($prod) { $r = $prod($s); return $r ? ($r['global_product_tax'] === null ? null : (float) $r['global_product_tax']) : 'none'; };
+    $check('điền thuế: mã WP trống thuế → ghi 5 (SYNC_TAX vẫn tắt)', $tx('G4A-T2') === 5.0 && $S::SYNC_TAX === false);
+    $check('điền thuế: mã đã khai 8 → không đụng, không chờ duyệt', $tx('G4A-T4') === 8.0 && !array_filter($holds('G4A-T4', 'pending'), static function ($x) { return strpos($x['rule'], 'tax') === 0; }));
+    $check('điền thuế: mã trống, kế toán gửi 7 → không ghi, hàng chờ tax-rate-not-allowed', $tx('G4A-T3') === null && count(array_filter($holds('G4A-T3', 'pending'), static function ($x) { return $x['rule'] === 'tax-rate-not-allowed'; })) === 1);
+    $check('điền thuế: mã cờ KCT (thuế trống) → không đụng', $tx('G4A-T7') === null);
+    $check('điền thuế: mã MỚI kéo về → có thuế 10', $tx('G4A-T10') === 10.0);
+    $G::save_settings(['tax_fill_empty' => '0'], 1);
+    $wpdb->query("UPDATE {$P} SET global_product_tax = NULL WHERE global_product_sku = 'G4A-T2'");
+    $sync();
+    $check('tắt ô điền thuế → mã trống giữ trống', $tx('G4A-T2') === null);
+    $G::save_settings(['tax_fill_empty' => '1'], 1);
+
+    // ------------------------------------------------------------------------------------------------ 12. AJAX cài đặt + màn
+    add_filter('wp_doing_ajax', '__return_true');
+    $die = function () { return function ($msg = '') { throw new RuntimeException('__ajax_done__' . (is_scalar($msg) ? $msg : '')); }; };
+    add_filter('wp_die_ajax_handler', $die);
+    $call = function ($fn, array $post) {
+        $_POST = $post; $_REQUEST = $post;
+        ob_start();
+        try { call_user_func(['TGS_Acc_Master_Gate', $fn]); return ['out' => ob_get_clean()]; }
+        catch (RuntimeException $e) { return ['out' => ob_get_clean(), 'msg' => $e->getMessage()]; }
+    };
+    $uid2 = wp_insert_user(['user_login' => 'g4a_set_' . wp_rand(1000, 9999), 'user_pass' => wp_generate_password(), 'role' => 'administrator']);
+    $cleanup_users[] = $uid2;
+    $opt_before = get_site_option($G::SETTINGS_OPTION);
+    wp_set_current_user($uid2);
+    $res = $call('ajax_settings_save', ['price_jump_pct' => '80', 'nonce' => wp_create_nonce(TGS_Acc_Admin::NONCE)]);
+    $check('lưu ngưỡng: quản trị shop → 403, không đổi', strpos($res['out'], '"success":false') !== false && get_site_option($G::SETTINGS_OPTION) === $opt_before, $res['out']);
+    wp_set_current_user(1);
+    $res = $call('ajax_settings_save', ['price_jump_pct' => '80', 'nonce' => 'sai']);
+    $check('lưu ngưỡng: nonce sai → chặn, không đổi', ($res['out'] === '-1' || strpos($res['msg'] ?? '', '__ajax_done__-1') === 0) && get_site_option($G::SETTINGS_OPTION) === $opt_before);
+    $res = $call('ajax_settings_save', ['price_jump_pct' => '900', 'nonce' => wp_create_nonce(TGS_Acc_Admin::NONCE)]);
+    $check('lưu ngưỡng: 900 % → lỗi khoảng, không đổi', strpos($res['out'], '"success":false') !== false && $G::price_jump_pct() === 50.0);
+    $res = $call('ajax_settings_save', ['price_jump_pct' => '80', 'nonce' => wp_create_nonce(TGS_Acc_Admin::NONCE)]);
+    $check('lưu ngưỡng: quản trị mạng + nonce → lưu 80', strpos($res['out'], '"success":true') !== false && $G::price_jump_pct() === 80.0);
+    $res = $call('ajax_settings', ['nonce' => wp_create_nonce(TGS_Acc_Admin::NONCE)]);
+    $check('đọc cài đặt: có values / locked / limits / log', strpos($res['out'], '"limits"') !== false && strpos($res['out'], '"price_jump_pct":80') !== false && strpos($res['out'], '"log"') !== false);
+    remove_filter('wp_die_ajax_handler', $die);
+    remove_filter('wp_doing_ajax', '__return_true');
+
+    // màn: tab + panel chỉ với quản trị mạng; JS chỉ nạp ở trang Cổng kế toán
+    // Trang Cổng kế toán tự tạo khoá cổng chờ / đệm kết nối khi hiện — giữ và trả lại như cũ.
+    $page_keep = ['cfg' => get_site_option(TGS_Acc_Config::OPTION, null), 'conn' => get_option('tgs_acc_conn_state', null)];
+    register_shutdown_function(function () use ($page_keep) {
+        $page_keep['cfg'] === null ? delete_site_option(TGS_Acc_Config::OPTION) : update_site_option(TGS_Acc_Config::OPTION, $page_keep['cfg']);
+        $page_keep['conn'] === null ? delete_option('tgs_acc_conn_state') : update_option('tgs_acc_conn_state', $page_keep['conn']);
+        delete_site_transient('tgs_okt_conn_' . get_current_blog_id());
+    });
+    $render = function () { ob_start(); include TGS_ACC_BRIDGE_PATH . 'admin/page-cong-ke-toan.php'; return ob_get_clean(); };
+    $html = $render();
+    $check('màn: quản trị mạng thấy tab + bảng hàng chờ + form ngưỡng', strpos($html, 'data-tab="gate"') !== false && strpos($html, 'id="taccHoldTable"') !== false && strpos($html, 'id="taccGateForm"') !== false);
+    wp_set_current_user($uid2);
+    $html2 = $render();
+    $check('màn: quản trị shop không thấy tab cổng kiểm', strpos($html2, 'data-tab="gate"') === false && strpos($html2, 'taccHoldTable') === false);
+    wp_set_current_user(1);
+    $_GET = ['page' => 'tgs-shop-management', 'view' => TGS_Acc_Admin::VIEW];
+    $G::enqueue();
+    $check('màn: nạp assets/cong-kiem.js ở trang Cổng kế toán', wp_script_is('tgs-acc-cong-kiem', 'enqueued') && file_exists(TGS_ACC_BRIDGE_PATH . 'assets/cong-kiem.js'));
+    wp_dequeue_script('tgs-acc-cong-kiem');
+    $_GET = ['page' => 'tgs-shop-management', 'view' => 'khac'];
+    $G::enqueue();
+    $check('màn: trang khác không nạp', !wp_script_is('tgs-acc-cong-kiem', 'enqueued'));
+    $_GET = [];
 }
 
 // ------------------------------------------------------------------------------------------------ 9. đếm lệch thuế (chỉ đọc)
