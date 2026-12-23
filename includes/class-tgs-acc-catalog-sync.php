@@ -66,6 +66,8 @@ class TGS_Acc_Catalog_Sync
     /**
      * Ghi thuế suất (global_product_tax) theo mã VAT ra bên kế toán. TẮT: 22/10/2026 đối chiếu lệch 449 mã (vd quà tặng Q…
      * bên này 0%, bên kế toán 10%) — thuế quyết định hoá đơn POS, bật khi hai bên đã thống nhất.
+     * G4a (23/12/2026): cổng thuế đã viết sẵn (TGS_Acc_Master_Gate::tax_issue — thuế ngoài {0,5,8,10} chặn, đổi thuế đã khai chờ
+     * duyệt) nhưng VẪN TẮT theo Q5: chỉ bật khi báo cáo lệch thuế = 0 (docs/G4A-CONG-KIEM-DU-LIEU-CHU.md §1).
      */
     const SYNC_TAX = false;
 
@@ -103,6 +105,8 @@ class TGS_Acc_Catalog_Sync
     private $erp_groups = [];
     /** @var array|null mã bảng giá → id */
     private $lists = null;
+    /** @var TGS_Acc_Master_Gate|null cổng kiểm dữ liệu chủ (G4a) của lượt kéo */
+    private $gate = null;
 
     // ------------------------------------------------------------------------------------------------ khởi động
 
@@ -296,6 +300,8 @@ class TGS_Acc_Catalog_Sync
     public function sync(array $o = [])
     {
         $this->dry = !empty($o['dry']);
+        // [2026-12-23 Nguyễn Văn Thủy] G4a — mỗi lượt kéo một cổng kiểm (giá / thuế / ĐVT / trạng thái bán), giá trị lạ vào hàng chờ (đóng góp)
+        $this->gate = new TGS_Acc_Master_Gate($this->dry);
         $api = $o['api'] ?? new TGS_Acc_Api_Client();
         if (!$api->ready()) {
             return new WP_Error('tgs_acc_not_ready', 'Chưa cấu hình kết nối phần mềm kế toán.');
@@ -369,8 +375,10 @@ class TGS_Acc_Catalog_Sync
             'skus'    => count($this->touched),
             'tables'  => $this->stat,
             'samples' => $this->samples,
-            'notes'   => array_slice($this->notes, 0, 50),
-            'noteCount' => count($this->notes),
+            'notes'   => array_slice(array_merge($this->gate()->notes(), $this->notes), 0, 50),
+            'noteCount' => count($this->notes) + count($this->gate()->notes()),
+            'held'    => $this->gate()->stat(),
+            'strict'  => TGS_Acc_Master_Gate::strict(),
             'at'      => current_time('mysql'),
         ];
         if (!$this->dry) {
@@ -380,6 +388,85 @@ class TGS_Acc_Catalog_Sync
                 (new self())->sync(['api' => $api, '_again' => true]);
             }
         }
+        return $out;
+    }
+
+    // [2026-12-23 Nguyễn Văn Thủy] G4a — đếm lệch thuế suất WP ↔ kế toán, CHỈ ĐỌC (điều kiện bật SYNC_TAX: lệch = 0) (đóng góp)
+    /**
+     * Đếm lệch thuế suất giữa bảng mạng (global_product_tax + is_kct) và mặt hàng bên kế toán (feed/products: taxRate + isKct).
+     * CHỈ ĐỌC hai bên: đọc trọn luồng mặt hàng (bỏ con trỏ, không lưu con trỏ), không ghi bảng nào.
+     * Định nghĩa "lệch" (docs/G4A-CONG-KIEM-DU-LIEU-CHU.md §1): mã có ở cả hai bên, còn hiệu lực bên WP, mã thuế chuẩn hoá
+     * (KCT / 0 / 5 / 8 / 10 / số lạ / chưa khai) khác nhau.
+     * @return array|WP_Error ['total' => mã so được, 'same', 'diff', 'buckets' => [loại => n], 'pairs' => ["wp→kt" => n], 'samples' => [..], 'erpOnly', 'wpOnly']
+     */
+    public static function tax_diff($api = null, $max_samples = 20)
+    {
+        global $wpdb;
+        $api = $api ?: new TGS_Acc_Api_Client();
+        if (!$api->ready()) {
+            return new WP_Error('tgs_acc_not_ready', 'Chưa cấu hình kết nối phần mềm kế toán.');
+        }
+        $norm = static function ($tax, $kct) {
+            if ((int) $kct === 1 || $kct === true) {
+                return 'KCT';
+            }
+            if ($tax === null || $tax === '') {
+                return '-';
+            }
+            $n = (float) $tax;
+            foreach ([0, 5, 8, 10] as $r) {
+                if (abs($n - $r) < 0.0005) {
+                    return (string) $r;
+                }
+            }
+            return 'lạ';
+        };
+        $wp = [];
+        foreach ((array) $wpdb->get_results('SELECT global_product_sku s, global_product_tax t, global_product_is_kct k FROM ' . self::t('global_product_name') . ' WHERE COALESCE(is_deleted, 0) = 0', ARRAY_A) as $r) {
+            $wp[(string) $r['s']] = $norm($r['t'], $r['k']);
+        }
+        $out = ['total' => 0, 'same' => 0, 'diff' => 0, 'buckets' => [], 'pairs' => [], 'samples' => [], 'erpOnly' => 0, 'wpOnly' => 0];
+        $seen = [];
+        $after = '';
+        for ($page = 0; $page < 500; $page++) {
+            $res = $api->get('/api/v1/catalog/feed/products', array_filter(['after' => $after, 'limit' => 1000]));
+            if (is_wp_error($res)) {
+                return $res;
+            }
+            $d = (array) $res['data'];
+            foreach ((array) ($d['items'] ?? []) as $p) {
+                $sku = (string) ($p['sku'] ?? '');
+                if ($sku === '' || isset($seen[$sku])) {
+                    continue;
+                }
+                $seen[$sku] = true;
+                if (!isset($wp[$sku])) {
+                    $out['erpOnly']++;
+                    continue;
+                }
+                $kt = $norm($p['taxRate'] ?? null, !empty($p['isKct']) ? 1 : 0);
+                $w = $wp[$sku];
+                $out['total']++;
+                if ($kt === $w) {
+                    $out['same']++;
+                    continue;
+                }
+                $out['diff']++;
+                $bucket = $w === '-' ? 'wp-chua-khai' : ($kt === '-' ? 'ketoan-chua-khai' : ($kt === 'lạ' || $w === 'lạ' ? 'muc-la' : 'khac-muc'));
+                $out['buckets'][$bucket] = ($out['buckets'][$bucket] ?? 0) + 1;
+                $out['pairs']["{$w}→{$kt}"] = ($out['pairs']["{$w}→{$kt}"] ?? 0) + 1;
+                if (count($out['samples']) < $max_samples) {
+                    $out['samples'][] = ['sku' => $sku, 'wp' => $w, 'ketoan' => $kt];
+                }
+            }
+            $next = (string) ($d['next'] ?? $after);
+            if (empty($d['more']) || $next === $after) {
+                break; // hết trang, hoặc con trỏ đứng yên (lỗi con trỏ micro giây — doc 15 §5) → dừng, không lặp mãi
+            }
+            $after = $next;
+        }
+        $out['wpOnly'] = count(array_diff_key($wp, $seen));
+        arsort($out['pairs']);
         return $out;
     }
 
@@ -562,6 +649,15 @@ class TGS_Acc_Catalog_Sync
         foreach ($this->rows_in(self::t('global_htsoft_unit_base'), 'global_product_sku', $skus) as $r) {
             $base[$r['global_product_sku']][$r['convert_unit']] = $r;
         }
+        // G4a — tắt bán hàng loạt: một trang tắt bán từ MASS_STOP_SALE mã đang bán trở lên → giữ cả loạt chờ duyệt.
+        $stops = 0;
+        foreach ($items as $p) {
+            $c = $have[(string) $p['sku']] ?? null;
+            if ($c && self::selling($c) && (!empty($p['noSale']) || (isset($p['isActive']) && !$p['isActive']))) {
+                $stops++;
+            }
+        }
+        $mass = $stops >= TGS_Acc_Master_Gate::mass_stop_sale();
         foreach ($items as $p) {
             $sku = (string) $p['sku'];
             $cur = $have[$sku] ?? null;
@@ -571,14 +667,59 @@ class TGS_Acc_Catalog_Sync
                 continue;
             }
             $row = $this->product_row($p, $cur);
+            // G4a — ĐVT rỗng / tỉ lệ hỏng: giữ ĐVT + Bảng gốc cũ; mã mới thì không xuống bán.
+            $units = (array) ($p['units'] ?? []);
+            $unit_rule = TGS_Acc_Master_Gate::units_issue($row['global_product_unit'], $units);
+            $keep_units = false;
+            if ($unit_rule) {
+                $target = ['table' => 'global_product_name', 'where' => ['global_product_sku' => $sku], 'set' => ['global_product_unit' => $row['global_product_unit']]];
+                if ($this->gate()->hold('units', $sku, $sku, 'units', $unit_rule, $cur['global_product_unit'] ?? null, ['unit' => $row['global_product_unit'], 'units' => $units], $target)) {
+                    if (!$cur) {
+                        $this->count('global_product_name', 'skip_new');
+                        continue;
+                    }
+                    unset($row['global_product_unit']);
+                    $keep_units = true;
+                }
+            } else {
+                $this->gate()->clear('units', $sku, 'units');
+            }
+            // G4a — trạng thái bán: chỉ giữ khi tắt bán hàng loạt.
+            if ($cur && self::selling($cur) && ((string) $row['global_product_status'] === '0' || (int) $row['global_product_htsoft_type'] === 5)) {
+                $sale = ['global_product_status' => $row['global_product_status'], 'global_product_htsoft_type' => $row['global_product_htsoft_type']];
+                $target = ['table' => 'global_product_name', 'where' => ['global_product_sku' => $sku], 'set' => $sale];
+                $old = ['global_product_status' => $cur['global_product_status'], 'global_product_htsoft_type' => $cur['global_product_htsoft_type']];
+                if ($mass && $this->gate()->hold('product', $sku, $sku, 'sale_status', TGS_Acc_Master_Gate::R_MASS_STOP, $old, $sale, $target)) {
+                    unset($row['global_product_status'], $row['global_product_htsoft_type']);
+                }
+            } else {
+                $this->gate()->clear('product', $sku, 'sale_status');
+            }
             if (!$cur) {
                 $row += ['global_product_sku' => $sku, 'global_blog_id' => get_main_site_id(), 'created_at' => current_time('mysql')];
             }
             $this->upsert($P, $cur, 'global_product_name_id', $row);
-            $this->apply_units($sku, (array) ($p['units'] ?? []), $base[$sku] ?? []);
+            if (!$keep_units) {
+                $this->apply_units($sku, $units, $base[$sku] ?? []);
+            }
             $this->apply_milk($sku, (string) ($p['name'] ?? ''), !empty($p['isUnder24m']), $milk[$sku] ?? null);
             $this->touched[$sku] = true;
         }
+    }
+
+    /** Mã đang bán ở bảng mạng: còn hiệu lực, trạng thái 1, không phải loại 5 (chỉ nhập). */
+    private static function selling(array $r)
+    {
+        return !(int) ($r['is_deleted'] ?? 0) && (string) ($r['global_product_status'] ?? '1') !== '0' && (int) ($r['global_product_htsoft_type'] ?? 0) !== 5;
+    }
+
+    /** Cổng kiểm của lượt (tạo khi sync() chưa tạo — vd gọi apply_* trực tiếp). */
+    private function gate()
+    {
+        if (!$this->gate) {
+            $this->gate = new TGS_Acc_Master_Gate($this->dry);
+        }
+        return $this->gate;
     }
 
     /** Cột item_id / Biến thể đã có chưa (migration 2026_11_09_000100 của tgs_shop_management). */
@@ -643,7 +784,7 @@ class TGS_Acc_Catalog_Sync
             }
         }
         if (self::SYNC_TAX && isset($p['taxRate']) && $p['taxRate'] !== null) {
-            $row['global_product_tax'] = (float) $p['taxRate'];
+            $this->tax_into($row, (string) $p['sku'], $p['taxRate'], $cur);
         }
         $group = (string) ($p['groupCode'] ?? '');
         $cat = $group !== '' ? $this->ensure_cat($group) : null;
@@ -659,6 +800,28 @@ class TGS_Acc_Catalog_Sync
             $this->notes[] = "{$p['sku']}: nhóm hàng {$group} chưa có bên này — giữ nhóm cũ.";
         }
         return $row;
+    }
+
+    /**
+     * G4a — thuế suất qua cổng (chỉ gọi khi SYNC_TAX bật): thuế ngoài {0,5,8,10} → chặn; đổi thuế đã khai → chờ duyệt; còn lại ghi.
+     * Tách riêng để test được khi SYNC_TAX còn tắt.
+     */
+    private function tax_into(array &$row, $sku, $rate, $cur)
+    {
+        $old = $cur['global_product_tax'] ?? null;
+        if ($cur && $old !== null && abs((float) $old - (float) $rate) < 0.0005) {
+            return; // không đổi
+        }
+        $rule = TGS_Acc_Master_Gate::tax_issue($rate, $cur ? $old : null);
+        if ($rule) {
+            $target = ['table' => 'global_product_name', 'where' => ['global_product_sku' => $sku], 'set' => ['global_product_tax' => is_numeric($rate) ? (float) $rate : null]];
+            if ($this->gate()->hold('product', $sku, $sku, 'global_product_tax', $rule, $old, $rate, $target)) {
+                return;
+            }
+        } else {
+            $this->gate()->clear('product', $sku, 'global_product_tax');
+        }
+        $row['global_product_tax'] = is_numeric($rate) ? (float) $rate : null;
     }
 
     /** Bảng gốc của một SKU: thay cả bộ (đơn vị không còn → xoá mềm). */
@@ -741,6 +904,38 @@ class TGS_Acc_Catalog_Sync
                 'default_unit_overridden' => !empty($pr['isDefaultUnit']) ? 1 : 0,
                 'is_deleted'              => 0,
             ];
+            // G4a — giá qua cổng: so với giá đang có (dòng đã xoá mềm coi như chưa có); không đạt → giữ giá cũ / không thêm dòng.
+            $cur_row = $have[$k] ?? null;
+            $old = $cur_row && !(int) $cur_row['is_deleted'] ? $cur_row['unit_price'] : null;
+            $new = isset($pr['price']) && $pr['price'] !== null ? $pr['price'] : null;
+            $same = $cur_row && ($old === null) === ($new === null) && ($new === null || (is_numeric($new) && abs((float) $old - (float) $new) < 0.0005));
+            if (!$same) {
+                $ref = "{$pr['priceListCode']}|{$sku}|{$unit}";
+                $rule = TGS_Acc_Master_Gate::price_issue($new, $old);
+                if ($rule) {
+                    $target = [
+                        'table'  => 'global_htsoft_stock_convert',
+                        'where'  => ['price_list_id' => $list, 'global_product_sku' => $sku, 'convert_unit' => $unit],
+                        'set'    => ['unit_price' => is_numeric($new) ? (float) $new : null, 'is_deleted' => 0],
+                        'insert' => ['price_list_id' => $list, 'global_product_sku' => $sku, 'convert_unit' => $unit, 'convert_from_tgs' => 1,
+                            'convert_to_htsoft' => $row['convert_to_htsoft'], 'default_unit_overridden' => $row['default_unit_overridden'], 'created_at' => current_time('mysql')],
+                    ];
+                    if ($this->gate()->hold('price', $ref, $sku, 'unit_price', $rule, $old, $new, $target)) {
+                        if (!$cur_row) {
+                            continue;
+                        }
+                        unset($row['unit_price']);
+                        if ((int) $cur_row['is_deleted']) {
+                            unset($row['is_deleted']); // dòng đã xoá mềm: không hồi lại với giá cũ
+                        }
+                    }
+                } else {
+                    $this->gate()->clear('price', $ref, 'unit_price');
+                }
+                if (isset($row['unit_price']) && is_numeric($row['unit_price'])) {
+                    $row['unit_price'] = (float) $row['unit_price'];
+                }
+            }
             if (!isset($have[$k])) {
                 $row += ['price_list_id' => $list, 'global_product_sku' => $sku, 'convert_unit' => $unit, 'created_at' => current_time('mysql')];
             }

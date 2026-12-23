@@ -557,6 +557,97 @@ class TGS_Acc_Cli
         WP_CLI::success("Shop #{$blog}: đối chứng lệch 0 (hash {$r['hash']})" . (empty($assoc['set']) ? '. Đặt nguồn ở màn Nguồn danh mục.' : ''));
     }
 
+    // [2026-12-23 Nguyễn Văn Thủy] G4a — đếm lệch thuế WP ↔ kế toán, chỉ đọc (đóng góp)
+    /**
+     * Đếm lệch thuế suất bảng mạng ↔ kế toán (CHỈ ĐỌC, không ghi gì). Điều kiện bật SYNC_TAX: diff = 0.
+     *
+     * [--format=<format>]
+     * : table (mặc định) | json
+     *
+     * ## EXAMPLES
+     *
+     *     wp tgs-acc tax-diff
+     *
+     * @subcommand tax-diff
+     */
+    public function tax_diff($args, $assoc)
+    {
+        $r = TGS_Acc_Catalog_Sync::tax_diff();
+        if (is_wp_error($r)) {
+            WP_CLI::error($r->get_error_message());
+        }
+        if (($assoc['format'] ?? 'table') === 'json') {
+            WP_CLI::line(wp_json_encode($r, JSON_UNESCAPED_UNICODE));
+            return;
+        }
+        WP_CLI::line("So được {$r['total']} mã: khớp {$r['same']}, LỆCH {$r['diff']} · chỉ có ở kế toán {$r['erpOnly']} · chỉ có ở WP {$r['wpOnly']}");
+        foreach ($r['buckets'] as $k => $n) {
+            WP_CLI::line("  {$k}: {$n}");
+        }
+        foreach (array_slice($r['pairs'], 0, 15, true) as $k => $n) {
+            WP_CLI::line("  WP {$k} kế toán: {$n}");
+        }
+        if ($r['samples']) {
+            WP_CLI\Utils\format_items('table', $r['samples'], ['sku', 'wp', 'ketoan']);
+        }
+    }
+
+    // [2026-12-23 Nguyễn Văn Thủy] G4a — hàng chờ duyệt dữ liệu chủ kéo từ kế toán (đóng góp)
+    /**
+     * Hàng chờ duyệt dữ liệu chủ kéo từ kế toán (G4a).
+     *
+     * ## OPTIONS
+     *
+     * <action>
+     * : list | approve | ignore
+     *
+     * [<id>]
+     * : Mã dòng chờ (approve / ignore).
+     *
+     * [--status=<status>]
+     * : list: pending (mặc định) | approved | ignored | superseded | logged | all
+     *
+     * [--limit=<n>]
+     * : list: số dòng (mặc định 50).
+     *
+     * [--format=<format>]
+     * : table (mặc định) | json
+     *
+     * ## EXAMPLES
+     *
+     *     wp tgs-acc hold list
+     *     wp tgs-acc hold approve 12
+     *     wp tgs-acc hold ignore 13
+     */
+    public function hold($args, $assoc)
+    {
+        $action = (string) ($args[0] ?? 'list');
+        if ($action === 'list') {
+            $status = (string) ($assoc['status'] ?? TGS_Acc_Master_Gate::ST_PENDING);
+            $rows = TGS_Acc_Master_Gate::rows($status === 'all' ? '' : $status, (int) ($assoc['limit'] ?? 50));
+            if (($assoc['format'] ?? 'table') === 'json') {
+                WP_CLI::line(wp_json_encode($rows, JSON_UNESCAPED_UNICODE));
+                return;
+            }
+            $view = array_map(static function ($r) {
+                return ['id' => $r['id'], 'sku' => $r['sku'], 'field' => $r['field'], 'rule' => $r['rule'], 'status' => $r['status'],
+                    'duyet' => $r['approvable'] ? 'được' : 'không', 'cu' => wp_json_encode($r['old_value'], JSON_UNESCAPED_UNICODE),
+                    'moi' => wp_json_encode($r['new_value'], JSON_UNESCAPED_UNICODE), 'lan' => $r['seen_count'], 'luc' => $r['last_seen_at']];
+            }, $rows);
+            WP_CLI::line('Cổng: ' . (TGS_Acc_Master_Gate::strict() ? 'BẬT (chặn + hàng chờ)' : 'TẮT — chỉ ghi nhật ký (TGS_ACC_STRICT_MASTER)') . ' · đang chờ: ' . TGS_Acc_Master_Gate::count_pending());
+            WP_CLI\Utils\format_items('table', $view, ['id', 'sku', 'field', 'rule', 'status', 'duyet', 'cu', 'moi', 'lan', 'luc']);
+            return;
+        }
+        if (!in_array($action, ['approve', 'ignore'], true) || empty($args[1])) {
+            WP_CLI::error('Dùng: wp tgs-acc hold list | approve <id> | ignore <id>');
+        }
+        $r = $action === 'approve' ? TGS_Acc_Master_Gate::approve((int) $args[1], get_current_user_id()) : TGS_Acc_Master_Gate::ignore((int) $args[1], get_current_user_id());
+        if (is_wp_error($r)) {
+            WP_CLI::error($r->get_error_message());
+        }
+        WP_CLI::success("Dòng {$r['id']}: {$r['status']}");
+    }
+
     private static function blog_arg($assoc)
     {
         // [2026-11-22 04:00 PM Johnny Chu - Chu Hoàng Anh] WP-CLI giữ --blog làm tham số chung (tên cũ của --url) nên --blog=N không tới lệnh: dùng --shop=N.
