@@ -23,6 +23,10 @@
  * TGS_ACC_MASTER_PRICE_MODE, TGS_ACC_MASTER_MASS_STOP_SALE, TGS_ACC_MASTER_TAX_CHANGE_HOLD, TGS_ACC_MASTER_TAX_FILL_EMPTY.
  * KHÔNG đặt ngưỡng ở open-ketoan: cổng chống chính dữ liệu kế toán sai / bị chiếm quyền, nên kế toán không được nới ngưỡng.
  *
+ * G2 (chốt anh Hoàng 23/12): cùng màn có 3 ngưỡng phiếu BH10 bất thường cho shop ghi gốc ở POS — ledger_window_days (3),
+ * ledger_future_days (1), ledger_max_total (50.000.000đ); hằng TGS_ACC_LEDGER_WINDOW_DAYS / _FUTURE_DAYS / _MAX_TOTAL thắng.
+ * TGS_Acc_Ledger_Guard đọc qua setting().
+ *
  * Thuế: TGS_Acc_Catalog_Sync::SYNC_TAX VẪN TẮT (Q5). Riêng chế độ "điền thuế cho mã WP đang trống" (tax_fill_empty, mặc định BẬT,
  * anh Hoàng chốt 23/12) ghi thuế kế toán cho mã chưa khai thuế bên WP (gồm mã mới), vẫn qua cổng; mã đã khai không đụng.
  *
@@ -92,8 +96,18 @@ class TGS_Acc_Master_Gate
         'mass_stop_sale'  => ['TGS_ACC_MASTER_MASS_STOP_SALE', self::MASS_STOP_SALE],
         'tax_change_hold' => ['TGS_ACC_MASTER_TAX_CHANGE_HOLD', self::TAX_CHANGE_HOLD],
         'tax_fill_empty'  => ['TGS_ACC_MASTER_TAX_FILL_EMPTY', true],
+        // [2026-12-23 Nguyễn Văn Thủy] G2 — ngưỡng phiếu BH10 bất thường ở shop ghi gốc ở POS (TGS_Acc_Ledger_Guard đọc), chốt anh Hoàng 23/12 (đóng góp)
+        'ledger_window_days' => ['TGS_ACC_LEDGER_WINDOW_DAYS', 3],
+        'ledger_future_days' => ['TGS_ACC_LEDGER_FUTURE_DAYS', 1],
+        'ledger_max_total'   => ['TGS_ACC_LEDGER_MAX_TOTAL', 50000000],
         'pull_masterdata' => ['TGS_ACC_PULL_MASTERDATA', true], // G4b: kéo định nghĩa KM / hạn mức / kênh / hình thức TT theo lịch kéo danh mục
         'promo_lookahead_days' => ['TGS_ACC_PROMO_LOOKAHEAD_DAYS', 30], // G4b câu 1 (23/12): kéo trước KM sắp chạy N ngày; 0 = chỉ KM hiệu lực hôm nay
+    ];
+    /** G2: khoảng cho phép của ngưỡng BH10 (ngày cũ nhất, ngày tương lai, tổng tiền đồng). */
+    const LEDGER_LIMITS = [
+        'ledger_window_days' => [0, 60],
+        'ledger_future_days' => [0, 7],
+        'ledger_max_total'   => [1000000, 10000000000],
     ];
 
     const ST_PENDING = 'pending';
@@ -140,6 +154,10 @@ class TGS_Acc_Master_Gate
                 return is_numeric($v) && (float) $v > 0 ? (float) $v : (float) $default;
             case 'mass_stop_sale':
                 return is_numeric($v) && (int) $v > 0 ? (int) $v : (int) $default;
+            case 'ledger_window_days':
+            case 'ledger_future_days':
+            case 'ledger_max_total':
+                return is_numeric($v) && (float) $v >= 0 ? (int) $v : (int) $default;
             case 'promo_lookahead_days':
                 return is_numeric($v) && (int) $v >= self::LOOKAHEAD_MIN && (int) $v <= self::LOOKAHEAD_MAX ? (int) $v : (int) $default;
             default:
@@ -158,7 +176,7 @@ class TGS_Acc_Master_Gate
                 $locked[$k] = $const;
             }
         }
-        return ['values' => $values, 'locked' => $locked, 'limits' => ['price_jump_pct' => [self::PRICE_JUMP_MIN, self::PRICE_JUMP_MAX], 'mass_stop_sale' => [self::MASS_STOP_MIN, self::MASS_STOP_MAX], 'promo_lookahead_days' => [self::LOOKAHEAD_MIN, self::LOOKAHEAD_MAX]]];
+        return ['values' => $values, 'locked' => $locked, 'limits' => ['price_jump_pct' => [self::PRICE_JUMP_MIN, self::PRICE_JUMP_MAX], 'mass_stop_sale' => [self::MASS_STOP_MIN, self::MASS_STOP_MAX], 'promo_lookahead_days' => [self::LOOKAHEAD_MIN, self::LOOKAHEAD_MAX]] + self::LEDGER_LIMITS];
     }
 
     /**
@@ -195,6 +213,15 @@ class TGS_Acc_Master_Gate
                 case 'mass_stop_sale':
                     if (!is_numeric($raw) || (int) $raw != $raw || (int) $raw < self::MASS_STOP_MIN || (int) $raw > self::MASS_STOP_MAX) {
                         return new WP_Error('tgs_acc_gate_range', 'Ngưỡng tắt bán hàng loạt phải là số nguyên ' . self::MASS_STOP_MIN . '–' . self::MASS_STOP_MAX . '.', ['status' => 422]);
+                    }
+                    $next[$k] = (int) $raw;
+                    break;
+                case 'ledger_window_days':
+                case 'ledger_future_days':
+                case 'ledger_max_total':
+                    [$lo, $hi] = self::LEDGER_LIMITS[$k];
+                    if (!is_numeric($raw) || (float) $raw != (int) $raw || (int) $raw < $lo || (int) $raw > $hi) {
+                        return new WP_Error('tgs_acc_gate_range', "Ô {$k} phải là số nguyên {$lo}–{$hi}.", ['status' => 422]);
                     }
                     $next[$k] = (int) $raw;
                     break;

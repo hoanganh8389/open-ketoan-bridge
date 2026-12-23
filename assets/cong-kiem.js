@@ -17,6 +17,10 @@
         mass_stop_sale: 'Ngưỡng tắt bán hàng loạt (số mã / trang kéo)',
         tax_change_hold: 'Đổi thuế đã khai phải duyệt',
         tax_fill_empty: 'Điền thuế kế toán cho mã WP chưa khai thuế (cả mã mới)',
+        // [2026-12-23 Nguyễn Văn Thủy] G2 — phiếu BH10 kế toán lập ở shop ghi gốc ở POS: vượt ngưỡng thì vào chờ xem, chưa trừ tồn
+        ledger_window_days: 'Phiếu BH10: cũ hơn quá số ngày này → chờ xem',
+        ledger_future_days: 'Phiếu BH10: ngày sau hôm nay quá số ngày này → chờ xem',
+        ledger_max_total: 'Phiếu BH10: tổng tiền trên mức này (đồng) → chờ xem',
         pull_masterdata: 'Kéo định nghĩa KM (BH18), hạn mức, kênh bán, hình thức TT về bảng WP (theo lịch kéo danh mục)',
         promo_lookahead_days: 'Kéo trước KM sắp chạy (số ngày, 0 = chỉ KM hiệu lực hôm nay)'
     };
