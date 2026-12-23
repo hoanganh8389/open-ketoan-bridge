@@ -31,7 +31,7 @@ if (!defined('ABSPATH')) {
 
 class TGS_Acc_Masterdata_Sync
 {
-    const DB_VERSION = '1';
+    const DB_VERSION = '2'; // 2 (23/12): promotion.upcoming; channel.used / seeded / updated_by_name; history.hold_id / actor_id / actor_login
     const DB_OPTION = 'tgs_acc_md_db';
     const STATE = 'tgs_acc_md_state';   // option mạng: [loại => ['etag', 'at', 'stat', 'error']]
     const LOCK = 'tgs_acc_md_lock';
@@ -47,7 +47,8 @@ class TGS_Acc_Masterdata_Sync
             effective_from DATE NULL,
             effective_to DATE NULL,
             branch_codes TEXT NULL,
-            channels TEXT NULL,",
+            channels TEXT NULL,
+            upcoming TINYINT(1) NOT NULL DEFAULT 0,",
         ],
         'quota' => [
             'path' => '/api/v1/sale-programs', 'query' => [], 'table' => 'tgs_acc_md_quota',
@@ -67,6 +68,9 @@ class TGS_Acc_Masterdata_Sync
             sort_order INT NOT NULL DEFAULT 0,
             is_active TINYINT(1) NOT NULL DEFAULT 1,
             is_default TINYINT(1) NOT NULL DEFAULT 0,
+            used TINYINT(1) NOT NULL DEFAULT 0,
+            seeded TINYINT(1) NOT NULL DEFAULT 0,
+            updated_by_name VARCHAR(191) NOT NULL DEFAULT '',
             source_updated_at VARCHAR(40) NOT NULL DEFAULT '',",
         ],
         'payment_method' => [
@@ -91,6 +95,44 @@ class TGS_Acc_Masterdata_Sync
     {
         add_action('admin_init', [__CLASS__, 'maybe_install']);
         add_action(TGS_Acc_Catalog_Sync::CRON, [__CLASS__, 'cron'], 20); // sau lượt kéo danh mục (ưu tiên 10)
+        add_action('tgs_acc_hold_approved', [__CLASS__, 'on_approved']);  // câu 3 (23/12): duyệt hàng chờ → thêm dòng lịch sử
+    }
+
+    /**
+     * Câu 3 (chốt 23/12): duyệt một dòng hàng chờ (định nghĩa G4b và cả giá / thuế / ĐVT / trạng thái bán G4a — chung đường duyệt) →
+     * thêm một dòng lịch sử change_type = approve: ai duyệt, lúc nào, mã dòng chờ, cũ → mới. Dòng chờ vẫn giữ decided_by / decided_at.
+     */
+    public static function on_approved($e)
+    {
+        if (!is_array($e) || empty($e['hold_id'])) {
+            return;
+        }
+        self::maybe_install();
+        global $wpdb;
+        $after = (array) ($e['after'] ?? []);
+        $where = (array) ($e['where'] ?? []);
+        $code = (string) ($where['source_code'] ?? ($e['ref_key'] ?? ''));
+        $version = isset($after['version']) ? (int) $after['version'] : 0;
+        $hash = (string) ($after['content_hash'] ?? '');
+        $kind = array_search((string) ($e['table'] ?? ''), array_column(self::KINDS, 'table', null), true);
+        $kinds = array_keys(self::KINDS);
+        if ($kind !== false && isset($where['source_code'])) {
+            // Bảng định nghĩa: lấy phiên bản / băm đang có sau khi duyệt (vd duyệt xoá hàng loạt không đổi phiên bản).
+            $cur = $wpdb->get_row($wpdb->prepare('SELECT version, content_hash FROM ' . self::table($kinds[$kind]) . ' WHERE source = %s AND source_code = %s', 'ketoan', $code), ARRAY_A);
+            if ($cur) {
+                $version = $version ?: (int) $cur['version'];
+                $hash = $hash !== '' ? $hash : (string) $cur['content_hash'];
+            }
+        }
+        $u = !empty($e['user_id']) ? get_userdata((int) $e['user_id']) : null;
+        $wpdb->insert(self::table('history'), [
+            'kind' => (string) ($e['kind'] ?? ''), 'source' => 'ketoan', 'source_code' => substr($code, 0, 191), 'version' => $version, 'content_hash' => $hash,
+            'change_type' => 'approve',
+            'payload' => wp_json_encode(['holdId' => (int) $e['hold_id'], 'rule' => $e['rule'] ?? '', 'field' => $e['field'] ?? '', 'table' => $e['table'] ?? '',
+                'where' => $where, 'old' => $e['before'] ?? null, 'new' => $after], JSON_UNESCAPED_UNICODE),
+            'hold_id' => (int) $e['hold_id'], 'actor_id' => (int) ($e['user_id'] ?? 0), 'actor_login' => $u ? substr((string) $u->user_login, 0, 60) : '',
+            'created_at' => (string) ($e['at'] ?? current_time('mysql')),
+        ]);
     }
 
     public static function enabled()
@@ -153,9 +195,13 @@ class TGS_Acc_Masterdata_Sync
             content_hash CHAR(64) NOT NULL DEFAULT '',
             change_type VARCHAR(16) NOT NULL DEFAULT '',
             payload LONGTEXT NULL,
+            hold_id BIGINT UNSIGNED NULL,
+            actor_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
+            actor_login VARCHAR(60) NOT NULL DEFAULT '',
             created_at DATETIME NULL,
             PRIMARY KEY  (id),
-            KEY kind_code (kind, source_code)
+            KEY kind_code (kind, source_code),
+            KEY hold_id (hold_id)
         ) {$cs};");
         update_site_option(self::DB_OPTION, self::DB_VERSION);
     }
@@ -221,6 +267,21 @@ class TGS_Acc_Masterdata_Sync
         $data = $res['data'] ?? null;
         if ($kind === 'promotion') {
             $etag = is_array($data) ? (string) ($data['etag'] ?? '') : '';
+            // Câu 1 (chốt 23/12): kéo trước KM sắp chạy — gọi thêm core.policy.list tại ?at = hôm nay + N ngày (tham số `at` có trong
+            // mã nguồn open-ketoan policy.routes.ts), gộp: mã có ở hôm nay lấy bản hôm nay; mã chỉ có ở mốc trước → upcoming = 1.
+            $days = (int) TGS_Acc_Master_Gate::setting('promo_lookahead_days');
+            if ($days > 0 && is_array($data) && isset($data['items']) && is_array($data['items'])) {
+                $res2 = $api->get($k['path'], $k['query'] + ['at' => self::ahead_day($days)]);
+                if (is_wp_error($res2)) {
+                    return $stat + ['error' => 'ahead:' . $res2->get_error_code()]; // thiếu nửa danh sách → không đụng bảng (tránh xoá mềm nhầm KM sắp chạy)
+                }
+                $ahead = $res2['data'] ?? null;
+                if (!is_array($ahead) || !isset($ahead['items']) || !is_array($ahead['items'])) {
+                    return $stat + ['error' => 'shape'];
+                }
+                $etag .= '|' . (string) ($ahead['etag'] ?? '');
+                $data['items'] = self::merge_ahead($data['items'], $ahead['items']);
+            }
             if (!$full && $etag !== '' && $etag === (string) ($prev['etag'] ?? '')) {
                 return $stat + ['skipped' => 'etag', 'etag' => $etag];
             }
@@ -265,8 +326,9 @@ class TGS_Acc_Masterdata_Sync
                     $fix = ['is_deleted' => 0, 'deleted_at' => null]; // mục quay lại (vd chương trình được bật lại) — cùng nội dung, cùng phiên bản
                 }
                 foreach ($rec['volatile'] ?? [] as $c => $v) {
-                    if ((string) $old[$c] !== (string) $v && abs((float) $old[$c] - (float) $v) >= 0.00005) {
-                        $fix[$c] = $v; // số vận hành (vd đã dùng của hạn mức): cập nhật, không lên phiên bản
+                    $same = is_numeric($old[$c]) && is_numeric($v) ? abs((float) $old[$c] - (float) $v) < 0.00005 : (string) $old[$c] === (string) $v;
+                    if (!$same) {
+                        $fix[$c] = $v; // số / cờ vận hành (đã dùng của hạn mức, KM sắp chạy, kênh đã dùng…): cập nhật, không lên phiên bản
                     }
                 }
                 if ($fix) {
@@ -340,6 +402,32 @@ class TGS_Acc_Masterdata_Sync
 
     // ------------------------------------------------------------------------------------------------ chuẩn hoá theo khuôn API
 
+    /** Ngày hôm nay + N ngày theo giờ của site (YYYY-MM-DD). */
+    public static function ahead_day($days)
+    {
+        return gmdate('Y-m-d', (int) current_time('timestamp') + (int) $days * DAY_IN_SECONDS);
+    }
+
+    /** Gộp danh sách hôm nay + danh sách mốc trước: mã đã có hôm nay giữ bản hôm nay; mã chỉ có ở mốc trước đánh dấu _upcoming. */
+    private static function merge_ahead(array $today, array $ahead)
+    {
+        $have = [];
+        foreach ($today as $p) {
+            $key = is_array($p) && is_string($p['policyKey'] ?? null) ? trim($p['policyKey']) : '';
+            if ($key !== '') {
+                $have[$key] = true;
+            }
+        }
+        foreach ($ahead as $p) {
+            $key = is_array($p) && is_string($p['policyKey'] ?? null) ? trim($p['policyKey']) : '';
+            if ($key !== '' && !isset($have[$key])) {
+                $have[$key] = true;
+                $today[] = ['_upcoming' => true] + $p;
+            }
+        }
+        return array_values($today);
+    }
+
     private static function hash(array $content)
     {
         return hash('sha256', (string) wp_json_encode($content, JSON_UNESCAPED_UNICODE));
@@ -397,6 +485,8 @@ class TGS_Acc_Masterdata_Sync
     private static function promotion($p)
     {
         $p = (array) $p;
+        $upcoming = !empty($p['_upcoming']) ? 1 : 0;
+        unset($p['_upcoming']);
         $code = is_string($p['policyKey'] ?? null) ? trim($p['policyKey']) : '';
         $ver = $p['version'] ?? null;
         $from = self::day($p['effectiveFrom'] ?? null);
@@ -415,7 +505,9 @@ class TGS_Acc_Masterdata_Sync
                 'policy_id' => substr((string) ($p['policyId'] ?? ''), 0, 200), 'rule_contract' => substr((string) $p['ruleContract'], 0, 100),
                 'upstream_hash' => substr((string) ($p['contentHash'] ?? ''), 0, 128), 'effective_from' => $from, 'effective_to' => $to,
                 'branch_codes' => wp_json_encode(array_values((array) ($scope['branchCodes'] ?? []))), 'channels' => wp_json_encode(array_values((array) ($scope['channels'] ?? []))),
+                'upcoming' => $upcoming,
             ],
+            'volatile' => ['upcoming' => $upcoming], // KM sắp chạy tới ngày: cờ về 0, cùng bản / cùng nội dung → không lên phiên bản
         ];
     }
 
@@ -455,10 +547,14 @@ class TGS_Acc_Masterdata_Sync
         }
         $content = ['code' => $code, 'name' => trim($c['name']), 'kind' => $kind, 'sortOrder' => (int) ($c['sortOrder'] ?? 0), 'active' => !isset($c['active']) || (bool) $c['active'],
             'isDefault' => $code === $default];
+        $ops = ['used' => !empty($c['used']) ? 1 : 0, 'seeded' => !empty($c['seeded']) ? 1 : 0,
+            'updated_by_name' => is_string($c['updatedByName'] ?? null) ? mb_substr($c['updatedByName'], 0, 191) : '', 'source_updated_at' => substr((string) ($c['updatedAt'] ?? ''), 0, 40)];
         return [
-            'code' => $code, 'version' => null, 'hash' => self::hash($content), 'payload' => $content + ['updatedAt' => (string) ($c['updatedAt'] ?? '')],
+            'code' => $code, 'version' => null, 'hash' => self::hash($content),
+            'payload' => $content + ['used' => $ops['used'] === 1, 'seeded' => $ops['seeded'] === 1, 'updatedAt' => $ops['source_updated_at'], 'updatedByName' => $ops['updated_by_name']],
             'cols' => ['name' => $content['name'], 'channel_kind' => $kind, 'sort_order' => $content['sortOrder'], 'is_active' => $content['active'] ? 1 : 0,
-                'is_default' => $content['isDefault'] ? 1 : 0, 'source_updated_at' => substr((string) ($c['updatedAt'] ?? ''), 0, 40)],
+                'is_default' => $content['isDefault'] ? 1 : 0] + $ops,
+            'volatile' => $ops, // câu 4 (23/12): đã dùng / tạo sẵn / người sửa / lúc sửa — cột riêng, cập nhật không lên phiên bản
         ];
     }
 

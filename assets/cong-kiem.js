@@ -17,7 +17,8 @@
         mass_stop_sale: 'Ngưỡng tắt bán hàng loạt (số mã / trang kéo)',
         tax_change_hold: 'Đổi thuế đã khai phải duyệt',
         tax_fill_empty: 'Điền thuế kế toán cho mã WP chưa khai thuế (cả mã mới)',
-        pull_masterdata: 'Kéo định nghĩa KM (BH18), hạn mức, kênh bán, hình thức TT về bảng WP (theo lịch kéo danh mục)'
+        pull_masterdata: 'Kéo định nghĩa KM (BH18), hạn mức, kênh bán, hình thức TT về bảng WP (theo lịch kéo danh mục)',
+        promo_lookahead_days: 'Kéo trước KM sắp chạy (số ngày, 0 = chỉ KM hiệu lực hôm nay)'
     };
     var RULE = {
         'price-range': 'Giá hỏng (âm / quá 10 tỷ / không phải số)', 'price-not-integer': 'Giá có số lẻ', 'price-to-zero': 'Giá về 0',

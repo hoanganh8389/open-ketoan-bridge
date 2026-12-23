@@ -18,7 +18,7 @@ Mã nguồn: `includes/class-tgs-acc-masterdata-sync.php` (`TGS_Acc_Masterdata_S
 
 | Loại | Endpoint | Quyền | Khuôn trả về (trong `data`) | Bảng WP |
 |---|---|---|---|---|
-| Định nghĩa KM (BH18) | `GET /api/v1/policies?domain=sale` (`core.policy.list`) | `catalog:read` | `{asOf, etag, items:[{policyKey, policyId, version, ruleContract, ownerModule, store, scope{branchCodes, channels}, effectiveFrom, effectiveTo, contentHash, params, problem?}]}` | `tgs_acc_md_promotion` |
+| Định nghĩa KM (BH18) | `GET /api/v1/policies?domain=sale` (`core.policy.list`), gọi **2 lần**: không `at` (hôm nay) và `at=<hôm nay + N ngày>` (§4a) | `catalog:read` | `{asOf, etag, items:[{policyKey, policyId, version, ruleContract, ownerModule, store, scope{branchCodes, channels}, effectiveFrom, effectiveTo, contentHash, params, problem?}]}` | `tgs_acc_md_promotion` |
 | Hạn mức (BH12, từng cửa hàng) | `GET /api/v1/sale-programs` | preHandler `catalog:read`; route-guards còn ghi `ban-hang:sales-program-read` (**UNKNOWN**, xem §6) | `[{code, name, programKind, mode, sku, …, validFrom, validTo, isActive, state, version, contentHash, quotas:[{branchCode, quotaQty, usedQty, remaining}], …, policyRef}]` | `tgs_acc_md_quota` (mỗi chương trình × cửa hàng một dòng) |
 | Kênh bán | `GET /api/v1/m/pos/channels` (`pos.channel.list`) | `catalog:read` | `{defaultCode, items:[{code, name, kind online/offline, sortOrder, active, used, seeded, updatedAt, updatedByName}]}` | `tgs_acc_md_channel` |
 | Hình thức thanh toán | `GET /api/v1/posting/payment-methods` (packages/kernel `posting-config.routes.ts`) | đọc | `[{code, name, accountCode, bankAccountCode, isReceivable, isActive, note, sortOrder, discountRate, partnerCode}]` (kế toán không có phiên bản) | `tgs_acc_md_payment_method` |
@@ -39,6 +39,7 @@ Bridge đọc lớp bọc `{ok, data}` qua `TGS_Acc_Api_Client::get()` như mọ
 | `effectiveFrom` / `effectiveTo` | `effective_from` / `effective_to` | ngày `YYYY-MM-DD`; `effectiveTo` để null nghĩa là không hạn; ngày kết thúc trước ngày bắt đầu là hỏng |
 | `scope.branchCodes` | `branch_codes` (JSON) | |
 | `scope.channels` | `channels` (JSON) | |
+| (chỉ có ở mốc kéo trước, chưa có hôm nay) | `upcoming` | 1 = KM sắp chạy; tới ngày → 0, không lên phiên bản (§4a) |
 | `params`, `ownerModule`, `store` và các trường trên | `payload` (JSON) | `params` phải là object hoặc mảng. Có `problem` (kế toán báo không đúng khuôn) thì là hỏng |
 
 ### 3.2 `tgs_acc_md_quota` (`source_code` = `<mã CT>|<mã cửa hàng>`)
@@ -64,9 +65,12 @@ Bridge đọc lớp bọc `{ok, data}` qua `TGS_Acc_Api_Client::get()` như mọ
 | `sortOrder` | `sort_order` |
 | `active` | `is_active` |
 | `code === defaultCode` | `is_default` |
+| `used` | `used` |
+| `seeded` | `seeded` |
+| `updatedByName` | `updated_by_name` |
 | `updatedAt` | `source_updated_at` |
 
-Phiên bản WP tự tăng khi nội dung đổi.
+Phiên bản WP tự tăng khi tên / loại / thứ tự / đang dùng / mặc định đổi. `used`, `seeded`, `updated_by_name`, `source_updated_at` là cột riêng (chốt 23/12, câu 4), cập nhật mỗi lượt kéo mà **không** lên phiên bản và không ghi lịch sử.
 
 ### 3.4 `tgs_acc_md_payment_method` (`source_code` = `code`)
 
@@ -99,11 +103,30 @@ Phiên bản WP tự tăng khi nội dung đổi.
 - Các dòng chờ hiện trong tab **Cổng kiểm dữ liệu chủ** (cột "Mã hàng" là mã định nghĩa, cột "Trường" là `definition`) và trong `wp tgs-acc hold list`.
 - Duyệt và Bỏ qua dùng cùng AJAX hoặc CLI như G4a. Chỉ quản trị mạng được làm.
 - Khi cổng tắt (`strict` = tắt), các luật trên chỉ ghi nhật ký và vẫn ghi đè như trước.
-- Duyệt từ hàng chờ ghi thẳng vào dòng đích. Lần duyệt này **không** thêm dòng vào `tgs_acc_md_history`; nhật ký duyệt nằm ở hàng chờ (ai duyệt, lúc nào).
+- Duyệt từ hàng chờ ghi vào dòng đích **và** thêm một dòng `tgs_acc_md_history` (chốt 23/12, câu 3): `change_type = approve`, `hold_id` (mã dòng chờ), `actor_id` / `actor_login` (ai duyệt), `created_at` (lúc duyệt), `payload = {holdId, rule, field, table, where, old, new}` (cũ → mới, đúng các cột được ghi).
+  - Áp dụng cho **mọi** dòng chờ, kể cả giá / thuế / ĐVT / trạng thái bán của G4a, vì hai bên dùng chung `TGS_Acc_Master_Gate::approve()`. Với dòng G4a: `kind` = loại dòng chờ, `source_code` = mã hàng, `version` = 0.
+  - Cơ chế: `approve()` (nhánh G4a) phát sự kiện `tgs_acc_hold_approved`; `TGS_Acc_Masterdata_Sync::on_approved()` nghe sự kiện đó và ghi dòng lịch sử.
+  - Dòng chờ vẫn giữ `decided_by` / `decided_at`. Bỏ qua thì không ghi lịch sử.
+
+## 4a. Kéo trước KM sắp chạy (chốt 23/12, câu 1)
+
+- `core.policy.list` nhận tham số `at` (mã nguồn `apps/api/src/modules/system/policy.routes.ts`, input `at: YYYY-MM-DD`). Nó trả các bản chính sách phủ ngày `at`, rồi lọc theo cửa sổ thời gian trong nội dung chương trình (`coversWindow`).
+- Mỗi lượt kéo gọi 2 lần: không `at` (hôm nay, theo giờ máy kế toán) và `at = hôm nay + N ngày` (theo giờ site WP).
+  - N là ô "Kéo trước KM sắp chạy (số ngày)" ở tab Cổng kiểm: mặc định **30**, nhận 0–365.
+  - Hằng `TGS_ACC_PROMO_LOOKAHEAD_DAYS` thắng ô trên màn. Đổi số ngày được ghi nhật ký ngưỡng.
+  - N = 0 thì chỉ gọi lần hôm nay.
+- Gộp hai danh sách:
+  - mã có trong danh sách hôm nay lấy **bản hôm nay**;
+  - mã chỉ có ở mốc trước thì thêm vào với `upcoming = 1`;
+  - KM hết hạn (không có ở cả hai danh sách) bị xoá mềm;
+  - KM chưa tới ngày **không** bị xoá mềm.
+- Lượt gọi mốc trước lỗi, hoặc trả khuôn sai: cả loại KM báo lỗi (`ahead:<mã lỗi>`) và bảng giữ nguyên, để không xoá mềm nhầm KM sắp chạy.
+- etag lưu là `etag hôm nay | etag mốc trước`; cả hai không đổi thì bỏ qua lượt đó.
+- Giới hạn: một mã đang chạy hôm nay mà có bản mới hiệu lực trong 30 ngày tới thì bảng vẫn giữ bản hôm nay (mỗi mã chỉ một dòng). Bản mới về khi tới ngày.
 
 ## 5. Lịch, công tắc, tắt bridge
 
-- **Lịch**: gắn vào cron kéo danh mục sẵn có `tgs_acc_catalog_sync` (5 phút), ưu tiên 20, tức chạy sau lượt kéo danh mục. Không tạo cron mới. Cron đó chỉ được đặt lịch khi kéo danh mục đang bật.
+- **Lịch** (chốt 23/12, câu 2: giữ chung): gắn vào cron kéo danh mục sẵn có `tgs_acc_catalog_sync` (5 phút), ưu tiên 20, tức chạy sau lượt kéo danh mục. Không tạo cron mới. Tắt kéo danh mục thì lượt kéo KM theo lịch cũng dừng; vẫn chạy tay được bằng CLI.
 - **Công tắc**: ô "Kéo định nghĩa KM (BH18), hạn mức, kênh bán, hình thức TT…" ở tab Cổng kiểm, mặc định **bật**. Hằng `TGS_ACC_PULL_MASTERDATA` trong wp-config thắng option. Tắt thì lịch không gọi kế toán.
 - **Chạy tay**: `wp tgs-acc masterdata [--dry] [--full] [--kinds=promotion,quota,channel,payment_method]`.
 - **Tắt bridge**: không ai ghi các bảng này. tsm và open-pos không đọc `tgs_acc_md_*` (đã grep `tgs_pos`, `tgs_shop_management`: 0 chỗ), nên bán hàng và nhập tay vẫn chạy (P-0 ý 4). Test `master-gate-bridge-off-wp-test.php` có kiểm thêm điểm này.
@@ -112,20 +135,21 @@ Phiên bản WP tự tăng khi nội dung đổi.
 
 1. **Khoá API của bridge có đọc được `/sale-programs` không.** preHandler cần `catalog:read`, nhưng bảng route-guards còn ghi `ban-hang:sales-program-read`. Nếu bị từ chối, loại `quota` báo lỗi (`http_403`…) và bảng giữ nguyên; các loại khác không ảnh hưởng.
 2. **Phạm vi tenant.** Bảng là cấp mạng (một bộ cho cả mạng). Khi chạy chế độ mỗi blog một khoá (per-blog key), cron chạy ở blog nào thì đọc của tenant đó. Nếu các blog nối vào các tenant khác nhau, định nghĩa sẽ ghi đè lẫn nhau. Với TGS (một tenant) thì không vấn đề gì.
-3. **KM hết hạn hoặc chưa tới hạn.** `core.policy.list` chỉ trả các phiên bản phủ ngày `at` (mặc định hôm nay). KM hết hạn vì thế biến mất khỏi danh sách và bị **xoá mềm**; KM tương lai chưa về. Xem câu chốt 1.
+3. **Ngày "hôm nay" hai bên.** Lần gọi không `at` dùng ngày theo cài đặt của kế toán (`settingsToday`); mốc trước tính theo giờ site WP. Nếu hai múi giờ lệch nhau thì mốc trước có thể xê dịch 1 ngày, không ảnh hưởng gì đáng kể.
 4. **Lớp bọc** `{ok, data}` và `etag` của `/policies` lấy theo mã nguồn, chưa gọi thật.
 
-## 7. Câu cần chốt
+## 7. Đã chốt (anh Hoàng, 23/12/2026)
 
-1. KM hết hạn: để xoá mềm như hiện nay, hay gọi thêm `at` (ví dụ +30 ngày) để kéo trước KM sắp chạy?
-2. Kéo danh mục tắt nhưng vẫn muốn kéo định nghĩa KM: có cần cron riêng không? Hiện tại thì không có.
-3. Kênh `used` / `seeded` và `updatedByName`: chưa lưu cột riêng, chỉ lưu `updatedAt`. G7 có cần không?
+1. Kéo trước KM sắp chạy 30 ngày: §4a.
+2. Lịch giữ chung với lịch kéo danh mục: §5.
+3. Duyệt hàng chờ ghi cả dòng lịch sử, kể cả dòng giá / thuế của G4a: §4.
+4. Kênh bán thêm cột `used` / `seeded` / `updated_by_name`; bảng nâng lên bản 2 bằng dbDelta, không mất dữ liệu: §3.3.
 
 ## 8. Test
 
 `tests/masterdata-sync-wp-test.php` dùng client kế toán giả trả đúng khuôn ở §2. Test chạy trên bản sao WP thử riêng (MariaDB riêng, không phải CSDL site) và tự dọn bảng / option.
 
-- Kết quả: **40/40**.
+- Kết quả: **58/58**.
 - Các ca kiểm:
   - tạo bảng;
   - ghi mới;
@@ -140,12 +164,15 @@ Phiên bản WP tự tăng khi nội dung đổi.
   - chạy thử;
   - công tắc tắt / bật;
   - cron;
-  - migration chạy lại.
+  - migration chạy lại;
+  - **câu 1**: gọi 2 lần với `at` = hôm nay + 30; KM sắp chạy vào bảng với `upcoming = 1`; mã đang chạy giữ bản hôm nay; KM hết hạn xoá mềm, KM chưa tới ngày không xoá; tới ngày thì `upcoming` về 0 mà không lên phiên bản; lượt mốc trước lỗi → bảng giữ nguyên; số ngày 7 / 0 / ngoài khoảng (422) / có nhật ký;
+  - **câu 3**: duyệt `version-back` ghi dòng `approve` (mã dòng chờ, người, lúc, bản 2 → bản 1); bỏ qua không ghi; duyệt dòng chờ G4a (tắt bán trên bảng tsm) cũng ghi;
+  - **câu 4**: kênh có cột `used` / `seeded` / `updated_by_name`; đổi thì cập nhật mà không lên phiên bản; bảng bản 1 (chưa có cột) nâng lên bản 2 không mất dòng, lượt kéo kế điền lại từ API.
 - Chạy lại toàn bộ test G4a trên cây G4b:
 
 | Test | Kết quả |
 |---|---|
-| master-gate (strict) | 73/73 |
+| master-gate (strict) | 75/75 |
 | log | 28/28 |
 | locked | 5/5 |
 | bridge-off | 5/5 |
