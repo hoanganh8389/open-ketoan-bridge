@@ -58,6 +58,7 @@ $F = [
     'channel' => [$ch('TAI_QUAY', 'Tại quầy'), $ch('ZALO', 'Zalo', 'online')],
     'payment_method' => [$pm('TM', 'Tiền mặt'), $pm('CK', 'Chuyển khoản', 0)],
     'promotion_ahead' => [], // core.policy.list tại ?at = hôm nay + N ngày (câu 1, 23/12)
+    'ss' => null,            // cài đặt bán hàng (tenant / admin/settings / gift-warehouse); null = khoá không đọc được (403)
     'err' => [],
 ];
 $api = new class($F) {
@@ -69,6 +70,13 @@ $api = new class($F) {
         $this->queries[] = [$path, $q];
         $kind = ['/api/v1/policies' => 'promotion', '/api/v1/sale-programs' => 'quota', '/api/v1/m/pos/channels' => 'channel', '/api/v1/posting/payment-methods' => 'payment_method'][$path] ?? '';
         if ($kind === 'promotion' && isset($q['at'])) { $kind = 'promotion_ahead'; }
+        if ($path === '/api/v1/tenant') { return $this->f['ss'] === null ? new WP_Error('http_403', 'Không có quyền') : ['data' => ['id' => '01TEN', 'code' => $this->f['ss']['tenant'], 'name' => 'Công ty']]; }
+        if ($path === '/api/v1/m/pos/admin/settings') { return in_array('ss_pos', $this->f['err'], true) ? new WP_Error('http_403', 'Thiếu quyền pos:report') : ['data' => $this->f['ss']['pos']]; }
+        if ($path === '/api/v1/m/pos/gift-warehouse') {
+            $b = (string) ($q['branch'] ?? '');
+            if (in_array('gift:' . $b, $this->f['err'], true)) { return new WP_Error('http_500', 'Kế toán lỗi'); }
+            return ['data' => $this->f['ss']['gift'][$b] ?? ['branch' => $b, 'saleWarehouse' => 'KBH-' . $b, 'giftWarehouse' => null, 'issue' => null]];
+        }
         if (in_array($kind, $this->f['err'], true)) { return new WP_Error('http_500', 'Kế toán lỗi'); }
         $items = $this->f[$kind];
         if ($kind === 'promotion' || $kind === 'promotion_ahead') { return ['data' => ['asOf' => '2026-12-23', 'etag' => md5(wp_json_encode($items)), 'items' => $items]]; }
@@ -84,7 +92,7 @@ $holds = function ($kind, $status = 'pending') use ($wpdb, $H) { return (array) 
 // ------------------------------------------------------------------------------------------------ 1. bảng + migration
 $check('mặc định: ô kéo dữ liệu chủ BẬT', $M::enabled());
 $M::maybe_install();
-$check('tạo đủ 5 bảng (4 loại + lịch sử), cấp mạng (base_prefix)', count(array_filter(array_map(function ($t) use ($wpdb) { return $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $t)); }, $tables))) === 5 && strpos($tables['promotion'], $wpdb->base_prefix) === 0);
+$check('tạo đủ 6 bảng (5 loại + lịch sử), cấp mạng (base_prefix)', count(array_filter(array_map(function ($t) use ($wpdb) { return $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $t)); }, $tables))) === 6 && strpos($tables['promotion'], $wpdb->base_prefix) === 0);
 $cols = $wpdb->get_col("SHOW COLUMNS FROM {$tables['channel']}");
 $check('bảng có nguồn, mã gốc, phiên bản, băm, updated_at', !array_diff(['source', 'source_code', 'version', 'content_hash', 'updated_at', 'is_deleted', 'payload'], $cols));
 $check('không dùng bảng plugin cũ wp_global_selling_policy*', !preg_grep('/selling_policy/', $tables));
@@ -292,5 +300,76 @@ $check('migration bản 1 → 2: thêm lại cột kênh / KM / lịch sử, kh�
 $run();
 $z = $row('channel', 'ZALO');
 $check('sau migration: lượt kéo điền cột kênh từ API, giữ phiên bản', (int) $z['used'] === 1 && (int) $z['seeded'] === 1 && $z['updated_by_name'] === 'Kế toán B' && (int) $z['version'] === $v0);
+
+
+// ------------------------------------------------------------------------------------------------ 15. cài đặt bán hàng BH17 (chốt 23/12)
+add_filter('tgs_acc_md_branches', $brf = static function () use (&$BR) { return $BR; });
+$BR = ['GT1', 'GT2'];
+// Khuôn pos.admin.settings: { values: posSettings (modules/pos/api/settings.ts POS_SETTING_DEFAULTS), keys: POS_SETTING_KEYS }
+$posv = ['returnDays' => 3, 'requireOpenShift' => false, 'shiftScope' => 'branch', 'cashDiffAlert' => 0, 'cashDiffJournal' => true, 'cashShortReason' => 'POS-THIEU-KET',
+    'cashOverReason' => 'POS-THUA-KET', 'returnBadWarehouses' => [], 'giftWarehouses' => ['GT1=KKM-GT1'], 'returnDaysByShop' => ['GT2=7'], 'returnCrossShop' => true,
+    'returnCrossShopOffShops' => ['GT2'], 'featureCustomerEdit' => false, 'featureStockOthers' => true, 'featureManualPromoAll' => false, 'featureSellOnCredit' => true,
+    'featureOnlineOrders' => false, 'featureInvoiceHold' => false, 'featureShipCollect' => false, 'expiryPushPct' => 30, 'transferReserveDays' => 5, 'billZMode' => 'gift_only',
+    'postingMode' => 'chot-ngay', 'postingNowShops' => []];
+$F['ss'] = ['tenant' => 'TGS', 'pos' => ['values' => $posv, 'keys' => ['returnDays' => 'bizcity.pos.return_days']], 'gift' => [
+    'GT1' => ['branch' => 'GT1', 'saleWarehouse' => 'KBH-GT1', 'giftWarehouse' => 'KKM-GT1', 'issue' => null],
+    'GT2' => ['branch' => 'GT2', 'saleWarehouse' => 'KBH-GT2', 'giftWarehouse' => null, 'issue' => 'Cửa hàng chưa khai kho quà'],
+]];
+$ss = function ($code) use ($row) { return $row('sale_setting', $code); };
+$r = $run(['kinds' => ['sale_setting']]);
+$t = $ss('TGS|pos');
+$check('cài đặt bán hàng: thêm 1 dòng cả tenant + 2 dòng chi nhánh (kho quà)', ($r['sale_setting']['insert'] ?? 0) === 3, wp_json_encode($r));
+$check('dòng tenant: tenant_ref TGS, scope tenant, hạn trả 3, nhận trả khác shop, công tắc tính năng (bán nợ, xem tồn shop khác bật)', $t && $t['tenant_ref'] === 'TGS' && $t['scope_type'] === 'tenant' && $t['branch_code'] === ''
+    && (int) $t['return_days'] === 3 && (int) $t['return_cross_shop'] === 1 && json_decode($t['features'], true) === ['customerEdit' => false, 'stockOthers' => true, 'manualPromoAll' => false, 'sellOnCredit' => true, 'onlineOrders' => false, 'invoiceHold' => false, 'shipCollect' => false]
+    && (int) $t['version'] === 1 && $t['source'] === 'ketoan');
+$g1 = $ss('TGS|gift:GT1'); $g2 = $ss('TGS|gift:GT2');
+$check('dòng chi nhánh: GT1 kho quà KKM-GT1; GT2 chưa khai (gift null, có lý do)', $g1 && $g1['scope_type'] === 'branch' && $g1['branch_code'] === 'GT1' && $g1['gift_warehouse'] === 'KKM-GT1' && $g1['sale_warehouse'] === 'KBH-GT1'
+    && $g2 && $g2['gift_warehouse'] === null && $g2['gift_issue'] === 'Cửa hàng chưa khai kho quà');
+$p1 = $M::return_policy('GT1', 'TGS'); $p2 = $M::return_policy('GT2', 'TGS');
+$check('chính sách trả hàng theo chi nhánh (đúng luật bootstrap): GT1 3 ngày, trả khác shop; GT2 7 ngày, chỉ cùng shop', $p1['days'] === 3 && $p1['crossShop'] === 'same_tax_code' && $p2['days'] === 7 && $p2['crossShop'] === 'same_shop', wp_json_encode([$p1, $p2]));
+$h0 = $hist('sale_setting');
+$r = $run(['kinds' => ['sale_setting']]);
+$check('kéo lại cùng dữ liệu → 3 giống, không ghi lịch sử', $r['sale_setting']['same'] === 3 && $hist('sale_setting') === $h0);
+$F['ss']['pos']['values']['returnDays'] = 5;
+$run(['kinds' => ['sale_setting']]);
+$check('đổi hạn trả 3 → 5 → phiên bản 2, có lịch sử update', (int) $ss('TGS|pos')['version'] === 2 && (int) $ss('TGS|pos')['return_days'] === 5 && $hist('sale_setting') === $h0 + 1 && $M::return_policy('GT1', 'TGS')['days'] === 5);
+// hỏng → hàng chờ, giữ bản cũ
+$F['ss']['pos']['values']['returnDays'] = 999;
+$F['ss']['gift']['GT1']['giftWarehouse'] = 123;
+$r = $run(['kinds' => ['sale_setting']]);
+$hs = $holds('sale_setting');
+$check('hạn trả 999 / mã kho quà là số → không ghi, giữ bản cũ, 2 dòng chờ def-invalid (không duyệt được)', (int) $ss('TGS|pos')['return_days'] === 5 && $ss('TGS|gift:GT1')['gift_warehouse'] === 'KKM-GT1'
+    && count($hs) === 2 && !array_filter($hs, static function ($x) { return $x['rule'] !== 'def-invalid' || (int) $x['approvable'] !== 0; }) && (int) $ss('TGS|pos')['is_deleted'] === 0, wp_json_encode($r));
+$F['ss']['pos']['values']['featureSellOnCredit'] = 'co';
+$F['ss']['pos']['values']['returnDays'] = 5;
+$run(['kinds' => ['sale_setting']]);
+$check('công tắc tính năng không phải true/false → hỏng, giữ bản cũ', json_decode($ss('TGS|pos')['features'], true)['sellOnCredit'] === true && count(array_filter($holds('sale_setting'), static function ($x) { return $x['ref_key'] === 'TGS|pos'; })) === 1);
+$F['ss']['pos']['values']['featureSellOnCredit'] = true;
+$F['ss']['gift']['GT1']['giftWarehouse'] = 'KKM-GT1';
+$run(['kinds' => ['sale_setting']]);
+$check('kế toán sửa đúng → dòng chờ thành bị thay', count($holds('sale_setting')) === 0);
+// một nhóm lỗi → giữ nhóm đó
+$F['err'] = ['gift:GT2'];
+$r = $run(['kinds' => ['sale_setting']]);
+$check('đọc kho quà GT2 lỗi → dòng GT2 giữ nguyên (không xoá mềm), báo lỗi một phần; nhóm khác vẫn chạy', (int) $ss('TGS|gift:GT2')['is_deleted'] === 0 && ($r['sale_setting']['partial']['gift:GT2'] ?? '') === 'http_500' && $r['sale_setting']['same'] === 2, wp_json_encode($r));
+$F['err'] = ['ss_pos'];
+$r = $run(['kinds' => ['sale_setting']]);
+$check('admin/settings bị từ chối (403) → dòng tenant giữ nguyên, kho quà vẫn kéo', (int) $ss('TGS|pos')['is_deleted'] === 0 && (int) $ss('TGS|pos')['return_days'] === 5 && ($r['sale_setting']['partial']['pos'] ?? '') === 'http_403');
+$F['err'] = [];
+$keep_ss = $F['ss']; $F['ss'] = null;
+$r = $run(['kinds' => ['sale_setting']]);
+$check('không đọc được mã tenant → cả loại báo lỗi, bảng giữ nguyên', ($r['sale_setting']['error'] ?? '') === 'tenant:http_403' && (int) $wpdb->get_var("SELECT COUNT(*) FROM {$tables['sale_setting']} WHERE is_deleted = 0") === 3);
+$F['ss'] = $keep_ss;
+// chi nhánh bỏ khỏi mạng → xoá mềm
+$BR = ['GT1'];
+$r = $run(['kinds' => ['sale_setting']]);
+$check('chi nhánh GT2 không còn trong mạng → dòng kho quà GT2 xoá mềm', (int) $ss('TGS|gift:GT2')['is_deleted'] === 1 && $r['sale_setting']['delete'] === 1);
+// tenant khác: không xoá chéo
+$F['ss']['tenant'] = 'OCHUONG';
+$r = $run(['kinds' => ['sale_setting']]);
+$check('khoá của tenant khác (OCHUONG) → thêm dòng riêng của tenant đó, KHÔNG xoá mềm dòng của TGS', $r['sale_setting']['insert'] === 2 && $r['sale_setting']['delete'] === 0 && (int) $ss('TGS|pos')['is_deleted'] === 0
+    && (int) $ss('TGS|gift:GT1')['is_deleted'] === 0 && $ss('OCHUONG|pos')['tenant_ref'] === 'OCHUONG' && $M::return_policy('GT1', 'TGS')['tenant'] === 'TGS');
+$check('bảng có cột tenant_ref / scope_type / branch_code', !array_diff(['tenant_ref', 'scope_type', 'branch_code', 'setting_group'], $wpdb->get_col("SHOW COLUMNS FROM {$tables['sale_setting']}")));
+remove_filter('tgs_acc_md_branches', $brf);
 
 echo ($fail ? 'KẾT QUẢ: SAI ' : 'KẾT QUẢ: ĐẠT ') . "{$ok}/" . ($ok + $fail) . "\n";

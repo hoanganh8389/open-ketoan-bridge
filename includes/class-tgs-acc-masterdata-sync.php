@@ -10,6 +10,7 @@
  *   GET /api/v1/sale-programs         (hạn mức từng cửa hàng, BH12)   →  tgs_acc_md_quota          (phiên bản tự tăng khi nội dung đổi)
  *   GET /api/v1/m/pos/channels        (kênh bán, NT-BH-031)           →  tgs_acc_md_channel        (phiên bản tự tăng)
  *   GET /api/v1/posting/payment-methods (hình thức thanh toán)        →  tgs_acc_md_payment_method (phiên bản tự tăng)
+ *   GET /api/v1/m/pos/admin/settings + /gift-warehouse?branch= (BH17) →  tgs_acc_md_sale_setting   (theo tenant / chi nhánh, phiên bản tự tăng)
  *   mọi lần thêm / đổi / xoá mềm                                    →  tgs_acc_md_history        (giữ bản cũ)
  *
  * Mọi bảng: source = 'ketoan', source_code (mã gốc), version, content_hash, payload (JSON gốc đã chuẩn hoá), is_deleted, updated_at.
@@ -31,7 +32,7 @@ if (!defined('ABSPATH')) {
 
 class TGS_Acc_Masterdata_Sync
 {
-    const DB_VERSION = '2'; // 2 (23/12): promotion.upcoming; channel.used / seeded / updated_by_name; history.hold_id / actor_id / actor_login
+    const DB_VERSION = '3'; // 2 (23/12): promotion.upcoming; channel.used / seeded / updated_by_name; history.hold_id / actor_id / actor_login. 3: bảng sale_setting
     const DB_OPTION = 'tgs_acc_md_db';
     const STATE = 'tgs_acc_md_state';   // option mạng: [loại => ['etag', 'at', 'stat', 'error']]
     const LOCK = 'tgs_acc_md_lock';
@@ -82,7 +83,30 @@ class TGS_Acc_Masterdata_Sync
             sort_order INT NULL,
             discount_rate DECIMAL(9,4) NULL,",
         ],
+        // [2026-12-23 Nguyễn Văn Thủy] G4b (chốt 23/12) — cài đặt bán hàng BH17 (website chỉ đọc): một dòng cả tenant + một dòng mỗi chi nhánh (đóng góp)
+        //   <tenant>|pos          ← GET /api/v1/m/pos/admin/settings (pos.admin.settings, quyền pos:report): hạn trả, trả khác shop, công tắc tính năng…
+        //   <tenant>|gift:<chi nhánh> ← GET /api/v1/m/pos/gift-warehouse?branch= (pos.gift-warehouse.get, quyền catalog:read): kho bán / kho quà (KKM)
+        'sale_setting' => [
+            'path' => '', 'query' => [], 'table' => 'tgs_acc_md_sale_setting',
+            'cols' => "tenant_ref VARCHAR(64) NOT NULL DEFAULT '',
+            scope_type VARCHAR(8) NOT NULL DEFAULT '',
+            branch_code VARCHAR(32) NOT NULL DEFAULT '',
+            setting_group VARCHAR(32) NOT NULL DEFAULT '',
+            return_days INT NULL,
+            return_cross_shop TINYINT(1) NULL,
+            features TEXT NULL,
+            sale_warehouse VARCHAR(32) NULL,
+            gift_warehouse VARCHAR(32) NULL,
+            gift_issue VARCHAR(255) NULL,",
+        ],
     ];
+
+    const SETTINGS_PATH = '/api/v1/m/pos/admin/settings';
+    const GIFT_PATH = '/api/v1/m/pos/gift-warehouse';
+    const TENANT_PATH = '/api/v1/tenant';
+    /** Công tắc máy bán ở BH17 (khoá bizcity.pos.feature_*, modules/pos/api/settings.ts) → tên trong cột features. */
+    const FEATURES = ['featureCustomerEdit' => 'customerEdit', 'featureStockOthers' => 'stockOthers', 'featureManualPromoAll' => 'manualPromoAll',
+        'featureSellOnCredit' => 'sellOnCredit', 'featureOnlineOrders' => 'onlineOrders', 'featureInvoiceHold' => 'invoiceHold', 'featureShipCollect' => 'shipCollect'];
 
     /** @var bool */
     private $dry = false;
@@ -259,8 +283,21 @@ class TGS_Acc_Masterdata_Sync
     private function pull($api, $kind, array $prev, $full)
     {
         $k = self::KINDS[$kind];
-        $res = $api->get($k['path'], $k['query']);
         $stat = ['insert' => 0, 'update' => 0, 'delete' => 0, 'same' => 0, 'held' => 0];
+        $prefix = '';  // chỉ so / xoá mềm các dòng có source_code bắt đầu bằng chuỗi này (bảng cài đặt: đúng tenant đang kéo)
+        $keep = [];    // tiền tố source_code của nhóm đọc lỗi lượt này → không coi là biến mất
+        if ($kind === 'sale_setting') {
+            $f = $this->sale_setting_records($api);
+            if (is_wp_error($f)) {
+                return $stat + ['error' => $f->get_error_code()];
+            }
+            [$records, $prefix, $keep] = [$f['records'], $f['prefix'], $f['keep']];
+            if ($f['partial']) {
+                $stat['partial'] = $f['partial'];
+            }
+            return $this->apply($kind, $k, $records, $prefix, $keep, $stat);
+        }
+        $res = $api->get($k['path'], $k['query']);
         if (is_wp_error($res)) {
             return $stat + ['error' => $res->get_error_code()]; // bảng giữ nguyên, lượt sau thử lại
         }
@@ -291,12 +328,20 @@ class TGS_Acc_Masterdata_Sync
         if ($records === null) {
             return $stat + ['error' => 'shape']; // khuôn trả về sai hẳn (không phải danh sách) → không đụng bảng
         }
+        return $this->apply($kind, $k, $records, $prefix, $keep, $stat);
+    }
+
+    /** Ghi danh sách bản ghi đã chuẩn hoá vào bảng của loại: thêm / đổi / giữ (cổng kiểm) / xoá mềm. */
+    private function apply($kind, array $k, array $records, $prefix, array $keep, array $stat)
+    {
         global $wpdb;
         $T = self::table($kind);
         $cur = [];
         if (get_site_option(self::DB_OPTION) === self::DB_VERSION) {
             foreach ((array) $wpdb->get_results($wpdb->prepare("SELECT * FROM {$T} WHERE source = %s", 'ketoan'), ARRAY_A) as $r) {
-                $cur[(string) $r['source_code']] = $r;
+                if ($prefix === '' || strpos((string) $r['source_code'], $prefix) === 0) {
+                    $cur[(string) $r['source_code']] = $r;
+                }
             }
         }
         $now = current_time('mysql');
@@ -363,7 +408,14 @@ class TGS_Acc_Masterdata_Sync
             $this->gate->clear($kind, $code, 'definition');
         }
         // Mục không còn ở kế toán → xoá mềm. Biến mất hàng loạt → giữ, chờ duyệt từng mục.
-        $gone = array_filter($cur, static function ($r, $c) use ($seen) { return !(int) $r['is_deleted'] && !isset($seen[$c]); }, ARRAY_FILTER_USE_BOTH);
+        $gone = array_filter($cur, static function ($r, $c) use ($seen, $keep) {
+            foreach ($keep as $kp) {
+                if (strpos((string) $c, $kp) === 0) {
+                    return false; // nhóm đọc lỗi lượt này: giữ nguyên
+                }
+            }
+            return !(int) $r['is_deleted'] && !isset($seen[$c]);
+        }, ARRAY_FILTER_USE_BOTH);
         $mass = count($gone) >= TGS_Acc_Master_Gate::mass_stop_sale();
         foreach ($gone as $code => $r) {
             if ($mass && $this->gate->hold($kind, (string) $code, (string) $code, 'definition', TGS_Acc_Master_Gate::R_MASS_DELETE, ['is_deleted' => 0], ['is_deleted' => 1],
@@ -401,6 +453,163 @@ class TGS_Acc_Masterdata_Sync
     }
 
     // ------------------------------------------------------------------------------------------------ chuẩn hoá theo khuôn API
+
+    // ------------------------------------------------------------------------------------------------ cài đặt bán hàng (BH17)
+
+    /**
+     * Chi nhánh cần đọc kho quà: mã chi nhánh của các blog trong mạng (TGS_Acc_Source::branch_of_blog), không trùng.
+     * Bộ lọc `tgs_acc_md_branches` cho phép đổi danh sách (test / mạng đặc biệt).
+     */
+    public static function branches()
+    {
+        $out = [];
+        foreach (TGS_Acc_Site::blogs() as $bid) {
+            $b = class_exists('TGS_Acc_Source') ? trim((string) TGS_Acc_Source::branch_of_blog((int) $bid)) : '';
+            if ($b !== '') {
+                $out[$b] = true;
+            }
+        }
+        return array_values(array_unique(array_map('strval', (array) apply_filters('tgs_acc_md_branches', array_keys($out)))));
+    }
+
+    /**
+     * Đọc cài đặt bán hàng: mã tenant (GET /api/v1/tenant) → dòng cả tenant (admin/settings) + mỗi chi nhánh một dòng kho quà.
+     * Một nhóm đọc lỗi → bỏ nhóm đó (giữ dòng cũ, không xoá mềm), nhóm khác vẫn ghi. Đọc mã tenant lỗi / tất cả lỗi → WP_Error.
+     * @return array|WP_Error ['records', 'prefix', 'keep', 'partial']
+     */
+    private function sale_setting_records($api)
+    {
+        $t = $api->get(self::TENANT_PATH, []);
+        if (is_wp_error($t)) {
+            return new WP_Error('tenant:' . $t->get_error_code(), 'Không đọc được mã tenant.');
+        }
+        $tenant = is_array($t['data'] ?? null) && is_string($t['data']['code'] ?? null) ? trim($t['data']['code']) : '';
+        if ($tenant === '' || strlen($tenant) > 60 || strpos($tenant, '|') !== false) {
+            return new WP_Error('tenant:shape', 'Kế toán không báo mã tenant.');
+        }
+        $records = [];
+        $keep = [];
+        $partial = [];
+        $ok = 0;
+        $res = $api->get(self::SETTINGS_PATH, []);
+        if (is_wp_error($res)) {
+            $keep[] = $tenant . '|pos';
+            $partial['pos'] = $res->get_error_code();
+        } else {
+            $records[] = self::pos_setting_row($tenant, $res['data'] ?? null);
+            $ok++;
+        }
+        $branches = self::branches();
+        foreach ($branches as $b) {
+            $r = $api->get(self::GIFT_PATH, ['branch' => $b]);
+            if (is_wp_error($r)) {
+                $keep[] = $tenant . '|gift:' . $b;
+                $partial['gift:' . $b] = $r->get_error_code();
+                continue;
+            }
+            $records[] = self::gift_row($tenant, $b, $r['data'] ?? null);
+            $ok++;
+        }
+        if (!$ok) {
+            return new WP_Error($partial['pos'] ?? 'error', 'Không đọc được cài đặt bán hàng.');
+        }
+        if (!$branches) {
+            $keep[] = $tenant . '|gift:'; // chưa biết chi nhánh nào → không xoá mềm dòng kho quà cũ
+        }
+        return ['records' => $records, 'prefix' => $tenant . '|', 'keep' => $keep, 'partial' => $partial];
+    }
+
+    /** Khoá danh sách "<cửa hàng>=<giá trị>" (parseWarehouseMap của module pos): mảng chuỗi, mỗi chuỗi có '=' ở giữa. */
+    private static function pair_list($v)
+    {
+        if (!is_array($v)) {
+            return null;
+        }
+        foreach ($v as $x) {
+            if (!is_string($x) || strpos($x, '=') < 1) {
+                return null;
+            }
+        }
+        return array_values($v);
+    }
+
+    private static function pos_setting_row($tenant, $data)
+    {
+        $code = $tenant . '|pos';
+        $v = is_array($data) && is_array($data['values'] ?? null) ? $data['values'] : null;
+        $days = $v['returnDays'] ?? null;
+        $byShop = self::pair_list($v['returnDaysByShop'] ?? []);
+        $off = $v['returnCrossShopOffShops'] ?? [];
+        $bad = $v === null || !is_int($days) || $days < 0 || $days > 60 || !is_bool($v['returnCrossShop'] ?? null) || $byShop === null
+            || !is_array($off) || array_filter($off, static function ($x) { return !is_string($x); });
+        foreach (array_keys(self::FEATURES) as $fk) {
+            if (array_key_exists($fk, (array) $v) && !is_bool($v[$fk])) {
+                $bad = true;
+            }
+        }
+        if ($bad) {
+            return self::invalid($code, $data);
+        }
+        $feat = [];
+        foreach (self::FEATURES as $fk => $name) {
+            $feat[$name] = ($v[$fk] ?? false) === true;
+        }
+        ksort($v);
+        $content = ['tenant' => $tenant, 'scope' => 'tenant', 'values' => $v];
+        return [
+            'code' => $code, 'version' => null, 'hash' => self::hash($content), 'payload' => $content + ['keys' => is_array($data['keys'] ?? null) ? $data['keys'] : []],
+            'cols' => ['tenant_ref' => $tenant, 'scope_type' => 'tenant', 'branch_code' => '', 'setting_group' => 'pos', 'return_days' => $days,
+                'return_cross_shop' => $v['returnCrossShop'] ? 1 : 0, 'features' => wp_json_encode($feat), 'sale_warehouse' => null, 'gift_warehouse' => null, 'gift_issue' => null],
+        ];
+    }
+
+    private static function gift_row($tenant, $branch, $data)
+    {
+        $code = $tenant . '|gift:' . $branch;
+        $d = is_array($data) ? $data : [];
+        $sale = $d['saleWarehouse'] ?? null;
+        $gift = $d['giftWarehouse'] ?? null;
+        $issue = $d['issue'] ?? null;
+        if (($d['branch'] ?? null) !== $branch || !is_string($sale) || trim($sale) === '' || strlen($sale) > 32 || ($gift !== null && (!is_string($gift) || trim($gift) === '' || strlen($gift) > 32))
+            || ($issue !== null && !is_string($issue))) {
+            return self::invalid($code, $data);
+        }
+        $content = ['tenant' => $tenant, 'scope' => 'branch', 'branch' => $branch, 'saleWarehouse' => $sale, 'giftWarehouse' => $gift, 'issue' => $issue];
+        return [
+            'code' => $code, 'version' => null, 'hash' => self::hash($content), 'payload' => $content,
+            'cols' => ['tenant_ref' => $tenant, 'scope_type' => 'branch', 'branch_code' => $branch, 'setting_group' => 'gift_warehouse', 'return_days' => null,
+                'return_cross_shop' => null, 'features' => null, 'sale_warehouse' => $sale, 'gift_warehouse' => $gift, 'gift_issue' => $issue === null ? null : mb_substr($issue, 0, 255)],
+        ];
+    }
+
+    /**
+     * Chính sách trả hàng của một chi nhánh, tính từ dòng cả tenant đã kéo — đúng luật module pos bootstrap-get.ts:105-108
+     * (daysOf: hạn riêng của shop hoặc hạn công ty; acceptsOtherShop: công tắc chung và shop không nằm trong danh sách không nhận).
+     * @return array|null ['days', 'crossShop' => same_shop|same_tax_code, 'tenant', 'version'] — null = chưa kéo
+     */
+    public static function return_policy($branch, $tenant = null)
+    {
+        global $wpdb;
+        if (get_site_option(self::DB_OPTION) !== self::DB_VERSION) {
+            return null;
+        }
+        $T = self::table('sale_setting');
+        $sql = "SELECT tenant_ref, version, payload FROM {$T} WHERE source = 'ketoan' AND setting_group = 'pos' AND is_deleted = 0";
+        $r = $tenant !== null ? $wpdb->get_row($wpdb->prepare($sql . ' AND tenant_ref = %s', $tenant), ARRAY_A) : $wpdb->get_row($sql . ' ORDER BY updated_at DESC LIMIT 1', ARRAY_A);
+        if (!$r) {
+            return null;
+        }
+        $v = (array) (json_decode((string) $r['payload'], true)['values'] ?? []);
+        $days = (int) ($v['returnDays'] ?? 3);
+        foreach ((array) ($v['returnDaysByShop'] ?? []) as $x) {
+            [$b, $d] = array_map('trim', explode('=', (string) $x, 2) + [1 => '']);
+            if ($b === (string) $branch && preg_match('/^\d{1,2}$/', $d) && (int) $d <= 60) {
+                $days = (int) $d;
+            }
+        }
+        $cross = !empty($v['returnCrossShop']) && !in_array((string) $branch, array_map('strval', (array) ($v['returnCrossShopOffShops'] ?? [])), true);
+        return ['days' => $days, 'crossShop' => $cross ? 'same_tax_code' : 'same_shop', 'tenant' => (string) $r['tenant_ref'], 'version' => (int) $r['version']];
+    }
 
     /** Ngày hôm nay + N ngày theo giờ của site (YYYY-MM-DD). */
     public static function ahead_day($days)

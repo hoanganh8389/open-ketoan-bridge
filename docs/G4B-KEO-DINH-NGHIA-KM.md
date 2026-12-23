@@ -21,6 +21,7 @@ Mã nguồn: `includes/class-tgs-acc-masterdata-sync.php` (`TGS_Acc_Masterdata_S
 | Định nghĩa KM (BH18) | `GET /api/v1/policies?domain=sale` (`core.policy.list`), gọi **2 lần**: không `at` (hôm nay) và `at=<hôm nay + N ngày>` (§4a) | `catalog:read` | `{asOf, etag, items:[{policyKey, policyId, version, ruleContract, ownerModule, store, scope{branchCodes, channels}, effectiveFrom, effectiveTo, contentHash, params, problem?}]}` | `tgs_acc_md_promotion` |
 | Hạn mức (BH12, từng cửa hàng) | `GET /api/v1/sale-programs` | preHandler `catalog:read`; route-guards còn ghi `ban-hang:sales-program-read` (**UNKNOWN**, xem §6) | `[{code, name, programKind, mode, sku, …, validFrom, validTo, isActive, state, version, contentHash, quotas:[{branchCode, quotaQty, usedQty, remaining}], …, policyRef}]` | `tgs_acc_md_quota` (mỗi chương trình × cửa hàng một dòng) |
 | Kênh bán | `GET /api/v1/m/pos/channels` (`pos.channel.list`) | `catalog:read` | `{defaultCode, items:[{code, name, kind online/offline, sortOrder, active, used, seeded, updatedAt, updatedByName}]}` | `tgs_acc_md_channel` |
+| Cài đặt bán hàng BH17 (§3.5) | `GET /api/v1/tenant` (mã tenant), `GET /api/v1/m/pos/admin/settings`, `GET /api/v1/m/pos/gift-warehouse?branch=` | tenant: đăng nhập là đọc được; admin/settings: `pos:report` (**UNKNOWN**, §6); gift-warehouse: `catalog:read` | xem §3.5 | `tgs_acc_md_sale_setting` |
 | Hình thức thanh toán | `GET /api/v1/posting/payment-methods` (packages/kernel `posting-config.routes.ts`) | đọc | `[{code, name, accountCode, bankAccountCode, isReceivable, isActive, note, sortOrder, discountRate, partnerCode}]` (kế toán không có phiên bản) | `tgs_acc_md_payment_method` |
 
 Bridge đọc lớp bọc `{ok, data}` qua `TGS_Acc_Api_Client::get()` như mọi lượt kéo khác.
@@ -86,6 +87,51 @@ Phiên bản WP tự tăng khi tên / loại / thứ tự / đang dùng / mặc 
 
 Phiên bản WP tự tăng khi nội dung đổi.
 
+### 3.5 `tgs_acc_md_sale_setting` — cài đặt bán hàng BH17 (chốt 23/12: mọi cài đặt ở open-ketoan, website chỉ đọc)
+
+Nguồn đọc trong mã nguồn open-ketoan, nhánh `origin/dev` `f2a9b3d18`, chỉ đọc:
+
+- `GET /api/v1/tenant` (`apps/api/src/modules/system/system.routes.ts:116-122`, `requireAuthenticated`) trả `data.code`. Đây là mã tenant, ghi vào cột `tenant_ref`.
+- `GET /api/v1/m/pos/admin/settings` (`modules/pos/api/actions/admin-settings.ts:6-12`, quyền `pos:report`) trả `{values: posSettings, keys: POS_SETTING_KEYS}`.
+  - Khuôn `values` lấy theo `modules/pos/api/settings.ts:14-50` (các khoá `bizcity.pos.*`), `:71-91` (mặc định) và `:110-157` (chuẩn hoá).
+  - Các trường liên quan: `returnDays`, `returnDaysByShop` (`"<shop>=<ngày>"`), `returnCrossShop`, `returnCrossShopOffShops`, `feature*`, `giftWarehouses`…
+- `GET /api/v1/m/pos/gift-warehouse?branch=` (`modules/pos/api/actions/gift-warehouse-get.ts:12-26`, quyền `catalog:read`) trả `{branch, saleWarehouse, giftWarehouse|null, issue|null}`, tức kho bán và kho quà (KKM) của cửa hàng.
+- Endpoint ứng viên `GET /api/v1/m/pos/bootstrap` (`modules/pos/api/actions/bootstrap-get.ts:28-29`) có sẵn `returnPolicy` (`:49`, `:105-108`), `features` (`:72`, `:122`) và `warehouses` (`:58`, `:115`). **Không dùng**, vì:
+  - nó cần quyền `pos:sell` (quyền bán hàng tại quầy);
+  - nó trả theo người đăng nhập (`user`, `manualPromo`), không phải dữ liệu chủ;
+  - khoá API của bridge không nên có quyền bán.
+
+Mỗi tenant có các dòng sau (`source_code` có tiền tố mã tenant, nên khoá của tenant khác không xoá chéo dòng của nhau):
+
+| `source_code` | `scope_type` | `branch_code` | Cột | Nguồn |
+|---|---|---|---|---|
+| `<tenant>\|pos` | `tenant` | `''` | `return_days` ← `values.returnDays`; `return_cross_shop` ← `values.returnCrossShop`; `features` (JSON `customerEdit, stockOthers, manualPromoAll, sellOnCredit, onlineOrders, invoiceHold, shipCollect` ← `values.feature*`); `payload.values` = **toàn bộ** cài đặt BH17 (cả `returnDaysByShop`, `returnCrossShopOffShops`, `giftWarehouses`, `billZMode`, `postingMode`…) | admin/settings |
+| `<tenant>\|gift:<chi nhánh>` | `branch` | mã chi nhánh | `sale_warehouse`, `gift_warehouse` (null = chưa khai), `gift_issue` | gift-warehouse |
+
+- **Chính sách trả hàng theo chi nhánh**: `TGS_Acc_Masterdata_Sync::return_policy($branch, $tenant)` trả `{days, crossShop: same_shop|same_tax_code}`. Hàm tính từ dòng tenant theo đúng luật `bootstrap-get.ts:105-108`:
+  - `daysOf`, `domain/returns.ts:284-293`: lấy hạn riêng của shop, không có thì lấy hạn công ty;
+  - `acceptsOtherShop`, `domain/returns.ts:221-222`: theo công tắc chung, trừ các shop nằm trong danh sách không nhận.
+- **Chi nhánh cần đọc** là mã chi nhánh của các blog trong mạng (`TGS_Acc_Source::branch_of_blog`); bộ lọc `tgs_acc_md_branches` đổi được danh sách này.
+- **Phiên bản**: WP tự tăng khi nội dung đổi, có ghi lịch sử. Kéo lại cùng dữ liệu thì không ghi gì.
+- **Cổng kiểm**: dữ liệu hỏng vào hàng chờ `def-invalid` (không duyệt được) và giữ bản cũ. Các trường hợp hỏng:
+  - `returnDays` không phải số nguyên 0–60;
+  - `returnCrossShop` không phải true/false;
+  - danh sách `"<shop>=…"` sai khuôn;
+  - công tắc tính năng không phải true/false;
+  - kho bán rỗng, mã kho không phải chuỗi hoặc dài quá 32 ký tự;
+  - `branch` trả về khác chi nhánh đã hỏi.
+- **Lỗi từng phần**:
+  - Một nhóm đọc lỗi (admin/settings bị từ chối, hoặc kho quà của một chi nhánh lỗi): giữ nguyên dòng của nhóm đó, không xoá mềm, CLI báo "lỗi một phần"; các nhóm khác vẫn ghi.
+  - Không đọc được mã tenant: cả loại báo lỗi, bảng giữ nguyên.
+  - Chi nhánh không còn trong mạng: dòng kho quà của chi nhánh đó bị xoá mềm.
+- **Lịch và công tắc**: chạy chung cron kéo danh mục và chung ô "Kéo định nghĩa KM…" của G4b. CLI: `wp tgs-acc masterdata --kinds=sale_setting`.
+
+### 3.6 Hình thức thanh toán: trước và sau G4b
+
+- **Trước G4b**: bridge chỉ đọc `GET /api/v1/posting/payment-methods` qua `TGS_Acc_Lists::rows('payment_methods')` (`includes/class-tgs-acc-lists.php:51-53`, `:125-157`). Kết quả lưu trong site option `tgs_acc_lists_cache` 10 phút (`TTL = 600`), chỉ để hiện ở tab "Danh mục kế toán". Không có bảng, không có phiên bản, không qua cổng kiểm.
+- **Sau G4b**: cùng endpoint đó được kéo theo lịch vào bảng `tgs_acc_md_payment_method` (có phiên bản, lịch sử, cổng kiểm), giống danh mục và chính sách. POS chưa đọc bảng này (G7 mới dùng).
+- **Chưa thử với kế toán thật**: khuôn lấy từ mã nguồn; test dùng kế toán giả.
+
 ## 4. Luật ghi và cổng kiểm (`TGS_Acc_Master_Gate`)
 
 | Tình huống | Xử lý |
@@ -136,7 +182,9 @@ Phiên bản WP tự tăng khi nội dung đổi.
 1. **Khoá API của bridge có đọc được `/sale-programs` không.** preHandler cần `catalog:read`, nhưng bảng route-guards còn ghi `ban-hang:sales-program-read`. Nếu bị từ chối, loại `quota` báo lỗi (`http_403`…) và bảng giữ nguyên; các loại khác không ảnh hưởng.
 2. **Phạm vi tenant.** Bảng là cấp mạng (một bộ cho cả mạng). Khi chạy chế độ mỗi blog một khoá (per-blog key), cron chạy ở blog nào thì đọc của tenant đó. Nếu các blog nối vào các tenant khác nhau, định nghĩa sẽ ghi đè lẫn nhau. Với TGS (một tenant) thì không vấn đề gì.
 3. **Ngày "hôm nay" hai bên.** Lần gọi không `at` dùng ngày theo cài đặt của kế toán (`settingsToday`); mốc trước tính theo giờ site WP. Nếu hai múi giờ lệch nhau thì mốc trước có thể xê dịch 1 ngày, không ảnh hưởng gì đáng kể.
-4. **Lớp bọc** `{ok, data}` và `etag` của `/policies` lấy theo mã nguồn, chưa gọi thật.
+4. **Khoá API của bridge đọc được `admin/settings` không.** Endpoint cần quyền `pos:report`. Các phạm vi khoá API (`packages/ketoan-legacy/src/authz-ke-toan.ts:36-44`: `documents:write`, `reports:read`, `catalog:write`, `pos:online`) đều **không** có `pos:report`, nên nhiều khả năng bị từ chối (403). Khi đó dòng `<tenant>|pos` không về: hạn trả và công tắc tính năng chưa kéo được, còn kho quà vẫn kéo (`catalog:read`). Muốn kéo được thì bên kế toán phải thêm `pos:report` vào một phạm vi khoá, hoặc mở một endpoint đọc cài đặt bằng `catalog:read`; việc này không làm ở bridge.
+5. **Công tắc BH17 cấp công ty khác** (ví dụ các công tắc tính năng ⑦ dùng cho bản ỚC) có nằm trong `bizcity.pos.*` hay không: chưa tìm thấy endpoint đọc riêng cho chúng. Hiện chỉ kéo các khoá mà `posSettings` trả về.
+6. **Lớp bọc** `{ok, data}` và `etag` của `/policies` lấy theo mã nguồn, chưa gọi thật.
 
 ## 7. Đã chốt (anh Hoàng, 23/12/2026)
 
@@ -149,7 +197,7 @@ Phiên bản WP tự tăng khi nội dung đổi.
 
 `tests/masterdata-sync-wp-test.php` dùng client kế toán giả trả đúng khuôn ở §2. Test chạy trên bản sao WP thử riêng (MariaDB riêng, không phải CSDL site) và tự dọn bảng / option.
 
-- Kết quả: **58/58**.
+- Kết quả: **73/73**.
 - Các ca kiểm:
   - tạo bảng;
   - ghi mới;
@@ -167,6 +215,7 @@ Phiên bản WP tự tăng khi nội dung đổi.
   - migration chạy lại;
   - **câu 1**: gọi 2 lần với `at` = hôm nay + 30; KM sắp chạy vào bảng với `upcoming = 1`; mã đang chạy giữ bản hôm nay; KM hết hạn xoá mềm, KM chưa tới ngày không xoá; tới ngày thì `upcoming` về 0 mà không lên phiên bản; lượt mốc trước lỗi → bảng giữ nguyên; số ngày 7 / 0 / ngoài khoảng (422) / có nhật ký;
   - **câu 3**: duyệt `version-back` ghi dòng `approve` (mã dòng chờ, người, lúc, bản 2 → bản 1); bỏ qua không ghi; duyệt dòng chờ G4a (tắt bán trên bảng tsm) cũng ghi;
+  - **cài đặt bán hàng**: thêm 1 dòng tenant + 2 dòng chi nhánh; chính sách trả hàng theo chi nhánh; idempotent; đổi phiên bản; hỏng → hàng chờ giữ bản cũ; lỗi một phần (kho quà một chi nhánh, admin/settings 403); lỗi mã tenant; chi nhánh rời mạng → xoá mềm; tenant khác không xoá chéo;
   - **câu 4**: kênh có cột `used` / `seeded` / `updated_by_name`; đổi thì cập nhật mà không lên phiên bản; bảng bản 1 (chưa có cột) nâng lên bản 2 không mất dòng, lượt kéo kế điền lại từ API.
 - Chạy lại toàn bộ test G4a trên cây G4b:
 

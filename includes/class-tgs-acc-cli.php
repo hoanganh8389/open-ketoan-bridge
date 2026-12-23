@@ -559,7 +559,7 @@ class TGS_Acc_Cli
 
     // [2026-12-23 Nguyễn Văn Thủy] G4b — kéo dữ liệu chủ bán hàng (định nghĩa KM, hạn mức, kênh, hình thức TT) (đóng góp)
     /**
-     * Kéo định nghĩa KM BH18, hạn mức, kênh bán, hình thức thanh toán về bảng WP (tgs_acc_md_*). Tự chạy theo lịch kéo danh mục (5 phút) khi ô "Kéo định nghĩa KM" bật và kéo danh mục đang bật.
+     * Kéo định nghĩa KM BH18, hạn mức, kênh bán, hình thức thanh toán, cài đặt bán hàng BH17 về bảng WP (tgs_acc_md_*). Tự chạy theo lịch kéo danh mục (5 phút) khi ô "Kéo định nghĩa KM" bật và kéo danh mục đang bật.
      *
      * [--dry]
      * : Chỉ đếm, không ghi.
@@ -568,7 +568,7 @@ class TGS_Acc_Cli
      * : Bỏ qua etag (đọc lại toàn bộ chính sách).
      *
      * [--kinds=<danh-sach>]
-     * : promotion,quota,channel,payment_method (mặc định tất cả).
+     * : promotion,quota,channel,payment_method,sale_setting (mặc định tất cả).
      */
     public function masterdata($args, $assoc)
     {
@@ -582,7 +582,7 @@ class TGS_Acc_Cli
         }
         $rows = [];
         foreach ($r as $kind => $s) {
-            $rows[] = ['loai' => $kind, 'them' => $s['insert'], 'doi' => $s['update'], 'xoa' => $s['delete'], 'giong' => $s['same'], 'cho_duyet' => $s['held'], 'ghi_chu' => ($s['skipped'] ?? '') . ($s['error'] ?? '')];
+            $rows[] = ['loai' => $kind, 'them' => $s['insert'], 'doi' => $s['update'], 'xoa' => $s['delete'], 'giong' => $s['same'], 'cho_duyet' => $s['held'], 'ghi_chu' => ($s['skipped'] ?? '') . ($s['error'] ?? '') . (!empty($s['partial']) ? ' lỗi một phần: ' . implode(', ', array_map(static function ($k, $v) { return "{$k}={$v}"; }, array_keys($s['partial']), $s['partial'])) : '')];
         }
         WP_CLI::line(($o['dry'] ? 'THỬ (không ghi) — ' : '') . 'Kéo dữ liệu chủ: ' . (TGS_Acc_Masterdata_Sync::enabled() ? 'lịch BẬT' : 'lịch TẮT'));
         WP_CLI\Utils\format_items('table', $rows, ['loai', 'them', 'doi', 'xoa', 'giong', 'cho_duyet', 'ghi_chu']);
