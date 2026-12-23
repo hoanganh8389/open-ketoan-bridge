@@ -65,9 +65,14 @@ class TGS_Acc_Master_Gate
     const R_UNIT_EMPTY = 'unit-empty';
     const R_UNIT_RATIO = 'unit-ratio';
     const R_MASS_STOP = 'mass-stop-sale';
+    // [2026-12-23 Nguyễn Văn Thủy] G4b — luật cho định nghĩa KM / hạn mức / kênh bán / hình thức TT kéo về (đóng góp)
+    const R_DEF_INVALID = 'def-invalid';       // định nghĩa hỏng (thiếu mã, khuôn sai, số ngoài khoảng) → không duyệt được
+    const R_VERSION_BACK = 'version-back';     // phiên bản lùi so với bản đang có → chờ duyệt
+    const R_VERSION_REUSE = 'version-reuse';   // cùng phiên bản mà nội dung khác (bản đã phát hành không được sửa) → chờ duyệt
+    const R_MASS_DELETE = 'mass-delete';       // một lượt kéo làm biến mất ≥ ngưỡng tắt bán hàng loạt mục đang có → chờ duyệt (từng mục)
 
     /** Luật "dữ liệu hỏng": không cho duyệt (duyệt = ghi giá trị hỏng), chỉ bỏ qua; kế toán sửa rồi kéo lại. */
-    const REJECT_ONLY = [self::R_PRICE_RANGE, self::R_PRICE_INT, self::R_TAX_SET, self::R_UNIT_EMPTY, self::R_UNIT_RATIO];
+    const REJECT_ONLY = [self::R_PRICE_RANGE, self::R_PRICE_INT, self::R_TAX_SET, self::R_UNIT_EMPTY, self::R_UNIT_RATIO, self::R_DEF_INVALID];
 
     const SETTINGS_OPTION = 'tgs_acc_master_gate_settings';
     const SETTINGS_LOG = 'tgs_acc_master_gate_settings_log';
@@ -77,6 +82,8 @@ class TGS_Acc_Master_Gate
     const PRICE_JUMP_MAX = 500;
     const MASS_STOP_MIN = 1;
     const MASS_STOP_MAX = 100000;
+    const LOOKAHEAD_MIN = 0;
+    const LOOKAHEAD_MAX = 365;
     /** Ô cài đặt → [hằng wp-config thắng, mặc định]. */
     const SETTINGS = [
         'strict'          => ['TGS_ACC_STRICT_MASTER', true],
@@ -85,6 +92,8 @@ class TGS_Acc_Master_Gate
         'mass_stop_sale'  => ['TGS_ACC_MASTER_MASS_STOP_SALE', self::MASS_STOP_SALE],
         'tax_change_hold' => ['TGS_ACC_MASTER_TAX_CHANGE_HOLD', self::TAX_CHANGE_HOLD],
         'tax_fill_empty'  => ['TGS_ACC_MASTER_TAX_FILL_EMPTY', true],
+        'pull_masterdata' => ['TGS_ACC_PULL_MASTERDATA', true], // G4b: kéo định nghĩa KM / hạn mức / kênh / hình thức TT theo lịch kéo danh mục
+        'promo_lookahead_days' => ['TGS_ACC_PROMO_LOOKAHEAD_DAYS', 30], // G4b câu 1 (23/12): kéo trước KM sắp chạy N ngày; 0 = chỉ KM hiệu lực hôm nay
     ];
 
     const ST_PENDING = 'pending';
@@ -131,6 +140,8 @@ class TGS_Acc_Master_Gate
                 return is_numeric($v) && (float) $v > 0 ? (float) $v : (float) $default;
             case 'mass_stop_sale':
                 return is_numeric($v) && (int) $v > 0 ? (int) $v : (int) $default;
+            case 'promo_lookahead_days':
+                return is_numeric($v) && (int) $v >= self::LOOKAHEAD_MIN && (int) $v <= self::LOOKAHEAD_MAX ? (int) $v : (int) $default;
             default:
                 return (bool) $v;
         }
@@ -147,7 +158,7 @@ class TGS_Acc_Master_Gate
                 $locked[$k] = $const;
             }
         }
-        return ['values' => $values, 'locked' => $locked, 'limits' => ['price_jump_pct' => [self::PRICE_JUMP_MIN, self::PRICE_JUMP_MAX], 'mass_stop_sale' => [self::MASS_STOP_MIN, self::MASS_STOP_MAX]]];
+        return ['values' => $values, 'locked' => $locked, 'limits' => ['price_jump_pct' => [self::PRICE_JUMP_MIN, self::PRICE_JUMP_MAX], 'mass_stop_sale' => [self::MASS_STOP_MIN, self::MASS_STOP_MAX], 'promo_lookahead_days' => [self::LOOKAHEAD_MIN, self::LOOKAHEAD_MAX]]];
     }
 
     /**
@@ -184,6 +195,12 @@ class TGS_Acc_Master_Gate
                 case 'mass_stop_sale':
                     if (!is_numeric($raw) || (int) $raw != $raw || (int) $raw < self::MASS_STOP_MIN || (int) $raw > self::MASS_STOP_MAX) {
                         return new WP_Error('tgs_acc_gate_range', 'Ngưỡng tắt bán hàng loạt phải là số nguyên ' . self::MASS_STOP_MIN . '–' . self::MASS_STOP_MAX . '.', ['status' => 422]);
+                    }
+                    $next[$k] = (int) $raw;
+                    break;
+                case 'promo_lookahead_days':
+                    if (!is_numeric($raw) || (int) $raw != $raw || (int) $raw < self::LOOKAHEAD_MIN || (int) $raw > self::LOOKAHEAD_MAX) {
+                        return new WP_Error('tgs_acc_gate_range', 'Số ngày kéo trước KM phải là số nguyên ' . self::LOOKAHEAD_MIN . '–' . self::LOOKAHEAD_MAX . '.', ['status' => 422]);
                     }
                     $next[$k] = (int) $raw;
                     break;

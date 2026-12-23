@@ -41,6 +41,8 @@
  *   includes/class-tgs-acc-gate.php         CỔNG CHỜ: REST /wp-json/tgs-acc/v1/pending để ERP (trạm ACC14) kéo chứng từ
  *   includes/class-tgs-acc-master-gate.php  CỔNG KIỂM DỮ LIỆU CHỦ (G4a): giá / thuế / ĐVT / trạng thái bán kéo về qua luật hợp lý,
  *                                           không đạt → giữ bản cũ + hàng chờ duyệt (wp tgs-acc hold …); TGS_ACC_STRICT_MASTER=false = chỉ ghi nhật ký
+ *   includes/class-tgs-acc-masterdata-sync.php DỮ LIỆU CHỦ BÁN HÀNG (G4b): định nghĩa KM BH18, hạn mức, kênh bán, hình thức TT → bảng
+ *                                           {base_prefix}tgs_acc_md_* có phiên bản (chỉ lưu, POS chưa đọc); wp tgs-acc masterdata
  *   includes/class-tgs-acc-catalog-sync.php DANH MỤC HÀNG: kéo mặt hàng / ĐVT / bảng giá / giá từ kế toán vào các bảng global
  *                                           (bật catalog_from_erp: cron 5 phút + khoá sửa bên này); nạp ban đầu: tools/danh-muc-hang.php
  *   includes/class-tgs-acc-events.php       SỰ KIỆN: hứng mọi lần ghi phiếu → JSONL theo ngày (uploads/tgs-acc-events) → gửi ERP tức thời,
@@ -86,6 +88,7 @@ require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-cli.php'; // [2026-11
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-embed.php';
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-master-gate.php'; // [2026-12-23 Nguyễn Văn Thủy] G4a — cổng kiểm dữ liệu chủ + hàng chờ duyệt (trước catalog-sync)
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-catalog-sync.php'; // danh mục hàng lấy từ phần mềm kế toán
+require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-masterdata-sync.php'; // [2026-12-23 Nguyễn Văn Thủy] G4b — định nghĩa KM BH18 / hạn mức / kênh bán / hình thức TT về bảng WP có phiên bản
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-warehouse-sync.php'; // phân kho lấy từ phần mềm kế toán (DM12)
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-ledger-mirror.php'; // lõi ghi bản sao chứng từ kế toán → local_ledger (mọi shop, không cần plugin POS)
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-trade-mapper.php'; // phiếu bán kế toán lập (TradeDoc) → bản sao
@@ -102,6 +105,7 @@ TGS_Acc_Branch_Sync::init();
 TGS_Acc_Ketoan_Events::init();
 TGS_Acc_Catalog_Sync::init();
 TGS_Acc_Master_Gate::init();
+TGS_Acc_Masterdata_Sync::init();
 TGS_Acc_Gate::init();
 // Gửi tức thời theo sự kiện: hứng mọi lần ghi phiếu, ghi JSONL theo ngày, gửi ERP cuối request, cron gửi lại khi lỗi.
 TGS_Acc_Events::init();
@@ -117,6 +121,9 @@ register_activation_hook(__FILE__, function () {
     }
     if (class_exists('TGS_Acc_Master_Gate')) {
         TGS_Acc_Master_Gate::maybe_install();
+    }
+    if (class_exists('TGS_Acc_Masterdata_Sync')) {
+        TGS_Acc_Masterdata_Sync::maybe_install();
     }
 });
 register_deactivation_hook(__FILE__, function () {
