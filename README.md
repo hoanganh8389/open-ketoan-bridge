@@ -20,6 +20,7 @@
 open-ketoan-bridge: cầu nối open-pos (tgs_pos / tgs_shop_management) ⇄ open-ketoan — đẩy chứng từ, nhận sự kiện, cấu hình kết nối
 
 Dữ liệu chủ kéo từ kế toán (giá / thuế / ĐVT / trạng thái bán) đi qua cổng kiểm, giá trị bất thường giữ bản cũ và vào hàng chờ duyệt (`wp tgs-acc hold …`); đếm lệch thuế chỉ đọc: `wp tgs-acc tax-diff` — xem [docs/G4A-CONG-KIEM-DU-LIEU-CHU.md](docs/G4A-CONG-KIEM-DU-LIEU-CHU.md).
+Định nghĩa KM BH18, hạn mức, kênh bán, hình thức thanh toán, cài đặt bán hàng BH17 kéo về bảng mạng mới có phiên bản `tgs_acc_md_*` (chỉ lưu, POS chưa dùng; `wp tgs-acc masterdata`) — xem [docs/G4B-KEO-DINH-NGHIA-KM.md](docs/G4B-KEO-DINH-NGHIA-KM.md).
 
 <!-- opensilk:footer:start -->
 ---

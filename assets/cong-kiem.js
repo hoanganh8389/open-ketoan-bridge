@@ -20,12 +20,15 @@
         // [2026-12-23 Nguyễn Văn Thủy] G2 — phiếu BH10 kế toán lập ở shop ghi gốc ở POS: vượt ngưỡng thì vào chờ xem, chưa trừ tồn
         ledger_window_days: 'Phiếu BH10: cũ hơn quá số ngày này → chờ xem',
         ledger_future_days: 'Phiếu BH10: ngày sau hôm nay quá số ngày này → chờ xem',
-        ledger_max_total: 'Phiếu BH10: tổng tiền trên mức này (đồng) → chờ xem'
+        ledger_max_total: 'Phiếu BH10: tổng tiền trên mức này (đồng) → chờ xem',
+        pull_masterdata: 'Kéo định nghĩa KM (BH18), hạn mức, kênh bán, hình thức TT về bảng WP (theo lịch kéo danh mục)',
+        promo_lookahead_days: 'Kéo trước KM sắp chạy (số ngày, 0 = chỉ KM hiệu lực hôm nay)'
     };
     var RULE = {
         'price-range': 'Giá hỏng (âm / quá 10 tỷ / không phải số)', 'price-not-integer': 'Giá có số lẻ', 'price-to-zero': 'Giá về 0',
         'price-jump': 'Giá đổi quá ngưỡng', 'tax-rate-not-allowed': 'Thuế ngoài 0-5-8-10', 'tax-change': 'Đổi thuế đã khai',
-        'unit-empty': 'ĐVT rỗng', 'unit-ratio': 'Tỉ lệ ĐVT hỏng', 'mass-stop-sale': 'Tắt bán hàng loạt'
+        'unit-empty': 'ĐVT rỗng', 'unit-ratio': 'Tỉ lệ ĐVT hỏng', 'mass-stop-sale': 'Tắt bán hàng loạt',
+        'def-invalid': 'Định nghĩa hỏng', 'version-back': 'Phiên bản lùi', 'version-reuse': 'Cùng bản khác nội dung', 'mass-delete': 'Xoá hàng loạt'
     };
     var ST = { pending: 'Đang chờ', approved: 'Đã duyệt', ignored: 'Đã bỏ qua', superseded: 'Bị thay', logged: 'Chỉ ghi nhật ký' };
     var state = null;

@@ -59,6 +59,21 @@ $cleanup = function () use ($wpdb, $P, $U, $C, $L, $H, $keep, $had_table, $hold_
     foreach ($keep as $o => $v) { $v === null ? delete_site_option($o) : update_site_option($o, $v); }
 };
 register_shutdown_function($cleanup);
+// [2026-12-23 Nguyễn Văn Thủy] G4b — duyệt ở test này ghi thêm lịch sử dữ liệu chủ (bảng tgs_acc_md_*): bảng chưa có trước khi chạy thì gỡ đi, có rồi thì xoá dòng mới (đóng góp)
+if (class_exists('TGS_Acc_Masterdata_Sync')) {
+    $MD = 'TGS_Acc_Masterdata_Sync';
+    $md_had = (bool) $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $MD::table('history')));
+    $md_max = $md_had ? (int) $wpdb->get_var('SELECT COALESCE(MAX(id), 0) FROM ' . $MD::table('history')) : 0;
+    $md_opt = get_site_option($MD::DB_OPTION, null);
+    register_shutdown_function(function () use ($wpdb, $MD, $md_had, $md_max, $md_opt) {
+        if ($md_had) {
+            $wpdb->query($wpdb->prepare('DELETE FROM ' . $MD::table('history') . ' WHERE id > %d', $md_max));
+            return;
+        }
+        foreach (array_merge(array_keys($MD::KINDS), ['history']) as $k) { $wpdb->query('DROP TABLE IF EXISTS ' . $MD::table($k)); }
+        $md_opt === null ? delete_site_option($MD::DB_OPTION) : update_site_option($MD::DB_OPTION, $md_opt);
+    });
+}
 $cleanup_users = [];
 register_shutdown_function(function () use (&$cleanup_users) { require_once ABSPATH . 'wp-admin/includes/user.php'; foreach ($cleanup_users as $u) { function_exists('wpmu_delete_user') ? wpmu_delete_user($u) : wp_delete_user($u); } });
 
