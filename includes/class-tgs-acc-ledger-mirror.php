@@ -63,6 +63,12 @@ final class TGS_Acc_Ledger_Mirror
         }, $entity, $pg_id);
     }
 
+    /** 'ketoan' cho phiếu kế toán lập (manual_*), 'pos' cho chứng từ máy bán. */
+    private static function group_of($entity)
+    {
+        return in_array((string) $entity, ['manual_sale', 'manual_return'], true) ? 'ketoan' : 'pos';
+    }
+
     /** Huỷ bản sao (xoá mềm mọi phiếu của chứng từ) theo bảng trạng thái. Chưa có bản sao → skipped. */
     public static function cancel($blog_id, $pg_id, $version)
     {
@@ -73,6 +79,12 @@ final class TGS_Acc_Ledger_Mirror
             $rows = (array) $wpdb->get_results($wpdb->prepare("SELECT role, ledger_id, version, entity FROM {$state} WHERE pg_id = %s FOR UPDATE", $pg_id));
             if (!$rows) {
                 return ['id' => $pg_id, 'version' => (int) $version, 'skipped' => true, 'ledger_ids' => [], 'person_id' => null];
+            }
+            // [2026-12-23 Nguyễn Văn Thủy] G2 — huỷ phiếu kế toán chỉ xoá mềm phiếu kế toán lập; khoá thuộc chứng từ máy bán → từ chối (đóng góp)
+            foreach ($rows as $r) {
+                if (!in_array((string) $r->entity, ['manual_sale', 'manual_return'], true)) {
+                    return new WP_Error('tgs_mirror_cross_source', 'Khoá pg:<id> thuộc chứng từ máy bán — huỷ phiếu kế toán không xoá được', ['status' => 409]);
+                }
             }
             $now = current_time('mysql');
             $ids = [];
@@ -149,6 +161,11 @@ final class TGS_Acc_Ledger_Mirror
             $known[$r->role] = (int) $r->ledger_id;
             $stored_version = max($stored_version, (int) $r->version);
             if ((string) $r->entity === 'fallback_order') $stored_fallback = true;
+            // [2026-12-23 Nguyễn Văn Thủy] G2 — khoá pg:<id> không đổi nhóm người lập: phiếu kế toán (manual_*) không ghi lên chứng từ
+            // máy bán và ngược lại (đóng góp)
+            if (self::group_of((string) $r->entity) !== self::group_of($entity)) {
+                return new WP_Error('tgs_mirror_cross_source', 'Khoá pg:<id> thuộc nhóm chứng từ khác (máy bán ↔ kế toán lập) — không ghi đè', ['status' => 409]);
+            }
         }
         if ($stored_fallback && $entity !== 'fallback_order') $stored_version = 0;
         if ($entity === 'fallback_order' && $known && !$stored_fallback) {
