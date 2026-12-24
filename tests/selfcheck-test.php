@@ -293,5 +293,20 @@ $r = TGS_Acc_Selfcheck::run(2, ['confirm_tenant' => true], ['profile' => 'chain'
 TGS_Acc_Selfcheck::enforce($r, $pauser);
 check('khoá cài đặt: hai cửa hàng cùng tenant → SC-3 đỏ + tự tạm dừng (P-0 giữ ở cả ba mô hình)', lvl($r, 'SC-3') === 'fail' && $paused === [2]);
 
+// [2026-12-24 Nguyễn Văn Thủy] G6b — SC-13: mã chi nhánh tgs_pos (vé) ↔ cầu nối (đóng góp)
+reset_state(); $GLOBALS['KEYMODE'] = [2 => 'own'];
+$r = TGS_Acc_Selfcheck::run(2, [], deps(new FakeClient(tenant_ok()), $GOOD_DOCS));
+check('SC-13: không có tgs_pos (không biết mã trên vé) → không báo', lvl($r, 'SC-13') === '');
+$r = TGS_Acc_Selfcheck::run(2, [], ['pos_branch' => 'cn01'] + deps(new FakeClient(tenant_ok()), $GOOD_DOCS));
+check('SC-13: mã trên vé trùng mã cầu nối (không phân biệt hoa thường) → xanh', lvl($r, 'SC-13') === 'pass');
+$r = TGS_Acc_Selfcheck::run(2, [], ['pos_branch' => 'TEST02'] + deps(new FakeClient(tenant_ok()), $GOOD_DOCS));
+check('SC-13: mã lệch → vàng, nêu cả hai mã', lvl($r, 'SC-13') === 'warn' && strpos(msg($r, 'SC-13'), 'TEST02') !== false && strpos(msg($r, 'SC-13'), 'CN01') !== false);
+$r = TGS_Acc_Selfcheck::run(2, [], ['pos_branch' => ''] + deps(new FakeClient(tenant_ok()), $GOOD_DOCS));
+check('SC-13: tgs_pos chưa có mã, cầu nối có → vàng', lvl($r, 'SC-13') === 'warn');
+$GLOBALS['BRANCH'] = '';
+$r = TGS_Acc_Selfcheck::run(2, [], ['pos_branch' => ''] + deps(new FakeClient(tenant_ok()), $GOOD_DOCS));
+check('SC-13: cả hai chưa có mã → không báo (SC-7 báo)', lvl($r, 'SC-13') === '');
+unset($GLOBALS['BRANCH']);
+
 echo ($fail ? 'KẾT QUẢ: SAI ' : 'KẾT QUẢ: ĐẠT ') . "{$ok}/" . ($ok + $fail) . "\n";
 exit($fail ? 1 : 0);

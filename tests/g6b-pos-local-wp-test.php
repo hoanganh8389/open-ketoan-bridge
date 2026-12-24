@@ -2,7 +2,8 @@
 /**
  * G6b — cầu nối gắn ba móc của shop nguồn `local` (tgs_pos): đường gửi hộp thư đi, quét BH10 / BH11 hằng đêm, ca kế toán khi đổi nguồn;
  * gửi đơn / hỏi ca bằng PHIÊN của thu ngân (vé TGS_POS_React_Shell::ticket thu hẹp về pos:sell, đổi qua wp-sso — TGS_Acc_Ketoan_Session);
- * quét BH10 tạm dùng khoá website (403 tới khi chốt cách xác thực) + kiểm logic quét qua bộ lọc tgs_acc_bh10_client.
+ * quét BH10 bằng vé quét của tài khoản kỹ thuật theo shop (TGS_POS_Sweep_Ticket — chỉ phieu-ban:read, gắn chi nhánh) qua bộ lọc
+ * tgs_acc_bh10_client; không bao giờ dùng khoá website cho lệnh module. Ca kế toán: người đổi nguồn không có vé → thu ngân ca gần nhất.
  * Chạy trên WordPress multisite TẠM có tgs_pos (bản có G5/G6) + tsm + cầu nối bật, site 2 = shop thử, và MÁY KẾ TOÁN GIẢ:
  *
  *   G6B_STUB_DIR=<tmp> G6B_SSO_SECRET=<khoá thử> php -S 127.0.0.1:<cổng> wp-content/plugins/open-ketoan-bridge/tests/g6b-stub-ke-toan.php &
@@ -25,7 +26,7 @@ if ((defined('TGS_KETOAN_SSO_SECRET') && TGS_KETOAN_SSO_SECRET !== '') || (defin
 if (!defined('TGS_POS_API_BASE')) define('TGS_POS_API_BASE', rtrim((string) getenv('G6B_STUB_URL'), '/') . '/api/v1/m');
 if (!preg_match('#/m/?$#', (string) TGS_POS_API_BASE)) { fwrite(STDERR, "TGS_POS_API_BASE của máy thử không phải module /m.\n"); exit(2); }
 $SITE = (int) (getenv('POS_SITE') ?: 2);
-if (!class_exists('TGS_Acc_Pos_Local') || !class_exists('TGS_Acc_Ketoan_Session') || !TGS_Acc_Ketoan_Session::available() || !class_exists('TGS_POS_Local_Outbox') || !get_site($SITE)) { fwrite(STDERR, "Cần cầu nối bật + tgs_pos G6 + site $SITE.\n"); exit(2); }
+if (!class_exists('TGS_Acc_Pos_Local') || !class_exists('TGS_Acc_Ketoan_Session') || !TGS_Acc_Ketoan_Session::available() || !class_exists('TGS_POS_Sweep_Ticket') || !class_exists('TGS_POS_Local_Outbox') || !get_site($SITE)) { fwrite(STDERR, "Cần cầu nối bật + tgs_pos G6 + site $SITE.\n"); exit(2); }
 $L = 'TGS_Acc_Pos_Local';
 $SS = 'TGS_Acc_Ketoan_Session';
 $O = 'TGS_POS_Local_Outbox';
@@ -69,6 +70,8 @@ $outsider = g5_user('g6b_outsider', [$SITE => 'subscriber']); // không được
 $super = 0;
 foreach (get_super_admins() as $login) { $u = get_user_by('login', $login); if ($u) { $super = (int) $u->ID; break; } }
 $orig_warn = get_site_option(TGS_Acc_Ketoan_Session::WARN_OPTION, null);
+$orig_sweep_acc = get_site_option(TGS_POS_Sweep_Ticket::OPTION, null);
+$orig_sweep_log = get_site_option(TGS_POS_Sweep_Ticket::LOG, null);
 switch_to_blog($SITE);
 $CFG = TGS_Acc_Config::OPTION;
 $orig_cfg = TGS_Acc_Site::opt($SITE, $CFG, null);
@@ -267,27 +270,26 @@ try {
     ];
     $put();
     TGS_Acc_Site::del($SITE, $L::SWEEP_OPTION);
+    TGS_POS_Sweep_Ticket::disable($SITE, $super);
     $c0 = count($calls());
     $s = $L::bh10_sweep($SITE, $today);
-    $kl = array_values(array_filter(array_slice($calls(), $c0), static function ($c) { return $c['path'] === '/api/v1/m/phieu-ban/docs'; }));
-    check('quét BH10 chưa chốt xác thực: gọi bằng khoá website → 403, báo auth_pending, không ghi gì, con trỏ không tiến', $s['ok'] === false && !empty($s['auth_pending'])
-        && !empty($s['hint']) && $s['applied'] === 0 && count($kl) === 1 && $kl[0]['auth'] === 'key' && strpos(implode(' ', $s['errors']), 'HTTP 403') !== false
+    check('shop chưa bật tài khoản quét → bỏ qua (no_sweep_account) + lời nhắc, KHÔNG gọi kế toán (không lùi về khoá website), con trỏ không tiến',
+        ($s['skipped_reason'] ?? '') === 'no_sweep_account' && strpos((string) ($s['hint'] ?? ''), 'sweep-account enable') !== false && count($calls()) === $c0
         && !isset($L::sweep_state($SITE)['cursor']), wp_json_encode($s, JSON_UNESCAPED_UNICODE));
-    // Logic quét kiểm qua bộ lọc tgs_acc_bh10_client với phiên phieu-ban:read do BÀI KIỂM tự ký (đứng thay cách xác thực sẽ chốt).
-    $tb = rtrim(strtr(base64_encode(wp_json_encode(['sub' => 'wp:' . $staff, 'email' => 'g6b@example.test', 'perms' => ['phieu-ban:read'], 'branch_code' => $BR,
-        'aud' => TGS_Acc_Config::sso_aud(), 'iat' => time(), 'exp' => time() + 60, 'nonce' => wp_generate_password(12, false)])), '+/', '-_'), '=');
-    $sr = TGS_Acc_Api_Client::raw($STUB, '')->post_public('/api/v1/auth/wp-sso', ['ticket' => $tb . '.' . rtrim(strtr(base64_encode(hash_hmac('sha256', $tb, $SECRET, true)), '+/', '-_'), '=')]);
-    $bh10_tok = is_array($sr) ? (string) ($sr['token'] ?? '') : '';
-    $bh10_client = static function () use ($STUB, $bh10_tok) { return TGS_Acc_Api_Client::session($STUB, $bh10_tok); };
-    add_filter('tgs_acc_bh10_client', $bh10_client);
-    check('bài kiểm có phiên phieu-ban:read để kiểm logic quét', $bh10_tok !== '');
+    check('quản trị mạng bật tài khoản quét BH10 cho shop (tgs_pos)', is_array(TGS_POS_Sweep_Ticket::enable($SITE, $super)));
+    $n_sso = count($ssos());
     $snap_ok = $wpdb->get_results($wpdb->prepare("SELECT * FROM {$wpdb->prefix}local_ledger WHERE local_ledger_source_id = %s ORDER BY local_ledger_id", 'pg:' . $orders['ok']['id']), ARRAY_A);
     $c0 = count($calls());
     $s = $L::bh10_sweep($SITE, $today);
     $sw = array_slice($calls(), $c0);
     $lists = array_values(array_filter($sw, static function ($c) { return $c['path'] === '/api/v1/m/phieu-ban/docs'; }));
     $details = array_values(array_filter($sw, static function ($c) { return strpos($c['path'], '/api/v1/m/phieu-ban/docs/') === 0; }));
-    check('quét: 4 danh sách (bán / trả × đã ghi sổ / đã huỷ), pageSize 500, đúng chi nhánh, client của bộ lọc tgs_acc_bh10_client', count($lists) === 4
+    $sw_sso = array_slice($ssos(), $n_sso);
+    check('quét đổi MỘT vé quét: quyền đúng [phieu-ban:read], sub tài khoản kỹ thuật biz:tgs-pos-sweep-b<shop>, gắn chi nhánh, không khoá API, không refreshTransport',
+        count($sw_sso) === 1 && $sw_sso[0]['sso']['perms'] === ['phieu-ban:read'] && $sw_sso[0]['sso']['sub'] === 'biz:tgs-pos-sweep-b' . $SITE
+        && strtoupper((string) $sw_sso[0]['sso']['branch_code']) === $BR && $sw_sso[0]['sso']['key'] === false && $sw_sso[0]['sso']['refreshTransport'] === false
+        && $sw_sso[0]['sso']['wp_user_id'] === null, wp_json_encode($sw_sso));
+    check('quét: 4 danh sách (bán / trả × đã ghi sổ / đã huỷ), pageSize 500, đúng chi nhánh, phiên quét (Bearer)', count($lists) === 4
         && count(array_filter($lists, static function ($c) use ($BR) { return $c['q']['pageSize'] === '500' && $c['q']['branchCodes'] === $BR && $c['auth'] === 'bearer'; })) === 4
         && array_column(array_column($lists, 'q'), 'status') === ['approved', 'cancelled', 'approved', 'cancelled'] && array_column(array_column($lists, 'q'), 'docType') === ['sale', 'sale', 'sale_return', 'sale_return'], wp_json_encode(array_column($lists, 'q')));
     check('chi tiết chỉ đọc cho phiếu chưa có bản sao (/docs/:id)', count($details) === 4, wp_json_encode(array_column($details, 'path')));
@@ -305,11 +307,18 @@ try {
     $c0 = count($calls());
     $s = $L::bh10_sweep($SITE, $today);
     $det2 = count(array_filter(array_slice($calls(), $c0), static function ($c) { return strpos($c['path'], '/api/v1/m/phieu-ban/docs/') === 0; }));
+    check('quét lại dùng phiên quét đệm (không đổi vé mới)', count($ssos()) === $n_sso + 1);
     check('quét lại: không ghi trùng, không đọc lại chi tiết phiếu đã có (khử trùng pg:<id>), chờ xem giữ nguyên', $s['ok'] && $s['applied'] + $s['returns'] === 0 && $s['held'] === 1 && $det2 === 0
         && (int) $wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->prefix}local_ledger WHERE local_ledger_source_id LIKE 'pg:a5eb1%'") === $n_ledger, wp_json_encode($s) . " chi tiết=$det2");
+    // Phiên quét bị thu (401) → đổi vé quét mới một lần, quét vẫn xong.
+    $ctl['revoke'] = array_values(array_unique(array_filter(array_column($calls(), 'session'))));
     $ctl['docs'][0]['status'] = 'cancelled';
     $put();
+    $n_sso = count($ssos());
     $s = $L::bh10_sweep($SITE, $today);
+    check('phiên quét bị thu (401) → đổi vé quét mới một lần, quét xong', $s['ok'] === true && count($ssos()) === $n_sso + 1, wp_json_encode($s));
+    $ctl['revoke'] = [];
+    $put();
     check('kế toán huỷ phiếu đã về → quét huỷ bản sao (xoá mềm)', $s['cancelled'] === 1 && TGS_Acc_Ledger_Mirror::ledger_id_of($SITE, $bid(1), 'sale') === 0, wp_json_encode($s));
     $ctl['docs'][] = $bdoc(10, $today, 108000);
     $ctl['detail_fail'] = [$bid(10)];
@@ -334,7 +343,24 @@ try {
     if (class_exists('TGS_Acc_Cli') && method_exists('TGS_Acc_Cli', 'bh10_sweep')) {
         check('lệnh tay wp tgs-acc bh10-sweep có (@subcommand bh10-sweep)', strpos((string) (new ReflectionMethod('TGS_Acc_Cli', 'bh10_sweep'))->getDocComment(), '@subcommand bh10-sweep') !== false);
     }
-    remove_filter('tgs_acc_bh10_client', $bh10_client);
+    // Kế toán khoá phiên quét theo chi nhánh của vé; phiên không có phieu-ban:read (phiên thu ngân) bị 403.
+    $sw = TGS_Acc_Ketoan_Session::sweep_token($SITE);
+    $r1 = is_array($sw) ? TGS_Acc_Api_Client::session($STUB, $sw['token'])->get('/api/v1/m/phieu-ban/docs', ['docType' => 'sale', 'branchCodes' => 'KHAC99', 'pageSize' => 10]) : null;
+    $d1 = is_wp_error($r1) ? $r1->get_error_data() : [];
+    check('phiên quét đọc chi nhánh khác → 403 BRANCH_OUT_OF_SCOPE', is_wp_error($r1) && (int) ($d1['status'] ?? 0) === 403 && $r1->get_error_code() === 'BRANCH_OUT_OF_SCOPE', is_wp_error($r1) ? $r1->get_error_code() : wp_json_encode($r1));
+    $ct = TGS_Acc_Ketoan_Session::token($SITE, $staff, ['pos:sell']);
+    $r2 = is_array($ct) ? TGS_Acc_Api_Client::session($STUB, $ct['token'])->get('/api/v1/m/phieu-ban/docs', ['docType' => 'sale', 'branchCodes' => $BR, 'pageSize' => 10]) : null;
+    check('phiên thu ngân (không phieu-ban:read) đọc BH10 → 403', is_wp_error($r2) && (int) (($r2->get_error_data() ?: [])['status'] ?? 0) === 403);
+    $r3 = TGS_Acc_Api_Client::raw($STUB, 'kt_g6b_stub_khong_that')->get('/api/v1/m/phieu-ban/docs', ['docType' => 'sale', 'branchCodes' => $BR, 'pageSize' => 10]);
+    check('khoá website đọc BH10 → 403 (cầu nối không dùng đường này)', is_wp_error($r3) && (int) (($r3->get_error_data() ?: [])['status'] ?? 0) === 403);
+    check('cả bài: không lệnh module nào đi bằng khoá website từ cầu nối', !array_filter($calls(), static function ($c) {
+        return strpos($c['path'], '/api/v1/m/') === 0 && $c['auth'] === 'key' && ($c['q']['pageSize'] ?? '') !== '10'; // pageSize 10 = lượt thử khoá ở trên
+    }));
+    TGS_POS_Sweep_Ticket::disable($SITE, $super);
+    $c0 = count($calls());
+    $s = $L::bh10_sweep($SITE, $today);
+    check('quản trị mạng tắt tài khoản quét → bỏ luôn phiên quét đệm, lượt sau bỏ qua, không gọi kế toán', ($s['skipped_reason'] ?? '') === 'no_sweep_account' && count($calls()) === $c0, wp_json_encode($s));
+    TGS_POS_Sweep_Ticket::enable($SITE, $super);
 
     /* ---------------- 3. ca kế toán khi đổi nguồn ---------------- */
     $shift_calls = static function () use ($calls) { return array_values(array_filter($calls(), static function ($c) { return $c['path'] === '/api/v1/m/pos/shifts/current'; })); };
@@ -343,11 +369,32 @@ try {
     $last = $shift_calls();
     check('hỏi đúng chi nhánh của shop (chi nhánh trên vé), bằng phiên pos:sell của người đang đổi nguồn', ($last[count($last) - 1]['q']['branch'] ?? '') === $BR
         && $last[count($last) - 1]['auth'] === 'bearer' && strtoupper((string) $last[count($last) - 1]['branch']) === $BR);
-    wp_set_current_user(0);
-    $k0 = count($shift_calls());
-    check('không có người dùng hiện tại (cron / CLI) → chưa biết → chặn, không hỏi', $L::shift_open(false, $SITE, 'local', 'ketoan') === true && count($shift_calls()) === $k0);
+    // Thu ngân thử mở rồi chốt một ca WP (ca gần nhất của shop; chốt rồi để đổi nguồn không vướng ca WP).
+    wp_set_current_user($staff);
+    [, $d] = g5_rest('POST', '/pos/shifts/open', ['openingCash' => 0]);
+    $sh = (string) ($d['data']['id'] ?? '');
+    [$st_close] = g5_rest('POST', '/pos/shifts/close', ['shiftId' => $sh, 'countedCash' => (int) $wpdb->get_var($wpdb->prepare('SELECT COALESCE(SUM(cash_in), 0) FROM ' . $A::table('local_orders') . ' WHERE shift_id = %s', $sh))]);
+    check('ca WP thử mở + chốt được', $sh !== '' && $st_close === 200, "$sh $st_close");
+    $lastc = $L::last_shift_cashier($SITE);
+    check('thu ngân ca gần nhất ở shop = thu ngân thử', $lastc === $staff, "last=$lastc");
+    $warn0 = $SS::warnings();
     wp_set_current_user($outsider);
-    check('người đổi nguồn không lấy được vé ở shop → chưa biết → chặn', $L::shift_open(false, $SITE, 'local', 'ketoan') === true);
+    $flush();
+    $n_sso = count($ssos());
+    $r = $L::shift_open(false, $SITE, 'local', 'ketoan');
+    $ls = array_slice($ssos(), $n_sso);
+    check('người đổi nguồn không lấy được vé ở shop → hỏi bằng thu ngân ca gần nhất (kế toán không có ca → false)', $r === false && $ls && end($ls)['sso']['wp_user_id'] === $staff
+        && end($ls)['sso']['perms'] === ['pos:sell'], wp_json_encode($ls));
+    check('hỏi ca không thêm cảnh báo "đơn chưa gửi" cho người đổi nguồn', !isset($SS::warnings()[$SITE . ':' . $outsider]) || isset($warn0[$SITE . ':' . $outsider]));
+    wp_set_current_user(0);
+    check('không có người dùng hiện tại (cron / CLI) → cũng hỏi bằng thu ngân ca gần nhất', $L::shift_open(false, $SITE, 'local', 'ketoan') === false);
+    $ST = $A::table('shifts');
+    $keep_sh = $wpdb->get_results("SELECT shift_id, user_id FROM {$ST}", ARRAY_A);
+    $wpdb->query("UPDATE {$ST} SET user_id = 0");
+    $k0 = count($shift_calls());
+    wp_set_current_user($outsider);
+    check('không có ca nào có thu ngân → chưa biết → chặn, không hỏi', $L::shift_open(false, $SITE, 'local', 'ketoan') === true && count($shift_calls()) === $k0);
+    foreach ($keep_sh as $x) $wpdb->update($ST, ['user_id' => (int) $x['user_id']], ['shift_id' => $x['shift_id']]);
     wp_set_current_user($staff);
     $ctl['shift'] = 'open'; $put();
     check('kế toán có ca mở → true', $L::shift_open(false, $SITE, 'local', 'ketoan') === true);
@@ -394,6 +441,8 @@ try {
     else { $wpdb->update($wpdb->options, ['option_value' => $orig_bt], ['option_name' => 'tgs_pos_sale_seq_bt']); wp_cache_delete('tgs_pos_sale_seq_bt', 'options'); }
     g5_mode($SITE, $orig_mode);
     $orig_warn === null ? delete_site_option(TGS_Acc_Ketoan_Session::WARN_OPTION) : update_site_option(TGS_Acc_Ketoan_Session::WARN_OPTION, $orig_warn);
+    $orig_sweep_acc === null ? delete_site_option(TGS_POS_Sweep_Ticket::OPTION) : update_site_option(TGS_POS_Sweep_Ticket::OPTION, $orig_sweep_acc);
+    $orig_sweep_log === null ? delete_site_option(TGS_POS_Sweep_Ticket::LOG) : update_site_option(TGS_POS_Sweep_Ticket::LOG, $orig_sweep_log);
     $left = (int) $wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->prefix}local_ledger WHERE local_ledger_code LIKE 'G5T%' OR local_ledger_source_id LIKE 'pg:a5e%'");
     restore_current_blog();
     require_once ABSPATH . 'wp-admin/includes/ms.php';

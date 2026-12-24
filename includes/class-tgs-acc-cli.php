@@ -684,7 +684,8 @@ class TGS_Acc_Cli
     /**
      * Quét phiếu bán (BH10) / phiếu trả (BH11) kế toán đã ghi sổ cho chi nhánh của shop về bản sao local_ledger — cùng đường quét hằng đêm
      * (TGS_Acc_Pos_Local::bh10_sweep: cần phieu-ban:read, hộp nhận, luật G2). Gửi lại bao nhiêu lần cũng không ghi trùng.
-     * Chưa chốt cách xác thực quét BH10 → kế toán trả 403, lệnh báo "chờ chốt xác thực" và thoát mã 1 (con trỏ không tiến).
+     * Đọc bằng vé quét của tài khoản kỹ thuật theo shop (tgs_pos, chỉ phieu-ban:read, gắn chi nhánh). Shop chưa bật tài khoản quét
+     * (wp tgs-pos sweep-account enable --shop=<id>) → lệnh báo và thoát mã 1 (con trỏ không tiến).
      *
      * ## OPTIONS
      * --shop=<id>
