@@ -4,7 +4,8 @@
  *   G6B_STUB_DIR=<thư mục tạm> G6B_SSO_SECRET=<khoá chung thử> php -S 127.0.0.1:<cổng> tests/g6b-stub-ke-toan.php
  * Đọc <dir>/control.json (bài kiểm ghi), ghi mỗi lượt gọi vào <dir>/calls.jsonl (đường, kiểu xác thực, khoá chống trùng, chi nhánh,
  * id đơn, số WP, codeSource, offlineCreatedAt, quyền / chi nhánh trên vé — không ghi vé, không ghi phiên, không thân đầy đủ).
- *   POST /api/v1/auth/wp-sso      kiểm chữ ký HMAC + hạn + vé dùng một lần → { token } (giả JWT, hạn control.token_ttl giây);
+ *   POST /api/v1/auth/wp-sso      kiểm chữ ký HMAC + hạn + vé dùng một lần → { token, user } (giả JWT, hạn control.token_ttl giây) +
+ *                                 tiêu đề Deprecation như kế toán thật; vé gắn chi nhánh + refreshTransport → 401 (SEC-08 R4);
  *                                 control.sso = ok | e401 | e500
  *   Lệnh module (pos / phieu-ban)  CHỈ nhận Authorization: Bearer <phiên> (khoá API website → 403 như kế toán thật: khoá thiếu pos:sell);
  *                                 phiên hết hạn / bị thu (control.revoke) → 401; thiếu quyền → 403; chi nhánh khác phiên → 403
@@ -43,7 +44,7 @@ if ($method === 'POST' && $path === '/api/v1/auth/wp-sso') {
     $mode = $ctl['sso'] ?? 'ok';
     [$tb, $ts] = array_pad(explode('.', (string) ($body['ticket'] ?? '')), 2, '');
     $claims = json_decode($b64d($tb), true) ?: [];
-    $log += ['sso' => ['perms' => $claims['perms'] ?? null, 'branch_code' => $claims['branch_code'] ?? null, 'sub' => $claims['sub'] ?? null, 'aud' => $claims['aud'] ?? null,
+    $log += ['sso' => ['perms' => $claims['perms'] ?? null, 'branch_code' => $claims['branch_code'] ?? null, 'sub' => $claims['sub'] ?? null, 'wp_user_id' => $claims['wp_user_id'] ?? null, 'aud' => $claims['aud'] ?? null,
         'tenant' => $claims['tenant'] ?? null, 'ttl' => isset($claims['exp'], $claims['iat']) ? $claims['exp'] - $claims['iat'] : null, 'refreshTransport' => isset($body['refreshTransport']),
         'key' => $h('X-Api-Key') !== '']];
     file_put_contents($dir . '/calls.jsonl', json_encode($log, JSON_UNESCAPED_UNICODE) . "\n", FILE_APPEND);
@@ -51,6 +52,7 @@ if ($method === 'POST' && $path === '/api/v1/auth/wp-sso') {
     if ($mode === 'e401' || $secret === '' || !hash_equals($b64e(hash_hmac('sha256', $tb, $secret, true)), $ts)) $err(401, 'UNAUTHORIZED', 'Vé đăng nhập không hợp lệ');
     $now = time();
     if (!isset($claims['exp']) || $claims['exp'] <= $now || $claims['exp'] - $claims['iat'] > 300) $err(401, 'UNAUTHORIZED', 'Vé hết hạn');
+    if (!empty($claims['branch_code']) && isset($body['refreshTransport'])) $err(401, 'UNAUTHORIZED', 'Vé gắn chi nhánh không lấy được phiên lõi');
     $used = $state('used');
     $hash = hash('sha256', $tb);
     if (isset($used[$hash])) $err(401, 'UNAUTHORIZED', 'Vé đăng nhập đã được dùng');
@@ -62,6 +64,7 @@ if ($method === 'POST' && $path === '/api/v1/auth/wp-sso') {
     $tokens = $state('tokens');
     $tokens[$token] = ['perms' => $claims['perms'] ?? [], 'branch' => $claims['branch_code'] ?? '', 'exp' => $exp, 'n' => $n];
     $state('tokens', $tokens);
+    header('Deprecation: true');
     $out(200, ['ok' => true, 'data' => ['token' => $token, 'user' => ['id' => 'u' . $n, 'email' => $claims['email'] ?? '', 'permissions' => $claims['perms'] ?? []]]]);
 }
 

@@ -1,7 +1,8 @@
 <?php
 /**
  * G6b — cầu nối gắn ba móc của shop nguồn `local` (tgs_pos): đường gửi hộp thư đi, quét BH10 / BH11 hằng đêm, ca kế toán khi đổi nguồn;
- * xác thực bằng PHIÊN Core đổi từ vé WordPress (TGS_Acc_Ketoan_Session), không dùng khoá website cho lệnh module.
+ * gửi đơn / hỏi ca bằng PHIÊN của thu ngân (vé TGS_POS_React_Shell::ticket thu hẹp về pos:sell, đổi qua wp-sso — TGS_Acc_Ketoan_Session);
+ * quét BH10 tạm dùng khoá website (403 tới khi chốt cách xác thực) + kiểm logic quét qua bộ lọc tgs_acc_bh10_client.
  * Chạy trên WordPress multisite TẠM có tgs_pos (bản có G5/G6) + tsm + cầu nối bật, site 2 = shop thử, và MÁY KẾ TOÁN GIẢ:
  *
  *   G6B_STUB_DIR=<tmp> G6B_SSO_SECRET=<khoá thử> php -S 127.0.0.1:<cổng> wp-content/plugins/open-ketoan-bridge/tests/g6b-stub-ke-toan.php &
@@ -19,9 +20,12 @@ $STUB = rtrim((string) getenv('G6B_STUB_URL'), '/');
 $DIR = (string) getenv('G6B_STUB_DIR');
 $SECRET = (string) getenv('G6B_SSO_SECRET');
 if ($STUB === '' || $DIR === '' || !is_dir($DIR) || strlen($SECRET) < 16) { fwrite(STDERR, "Đặt G6B_STUB_URL + G6B_STUB_DIR + G6B_SSO_SECRET (máy kế toán giả tests/g6b-stub-ke-toan.php).\n"); exit(2); }
-if (defined('TGS_KETOAN_SSO_SECRET') && TGS_KETOAN_SSO_SECRET !== '') { fwrite(STDERR, "Máy thử có hằng TGS_KETOAN_SSO_SECRET — bài kiểm cần đặt khoá thử qua option.\n"); exit(2); }
+if ((defined('TGS_KETOAN_SSO_SECRET') && TGS_KETOAN_SSO_SECRET !== '') || (defined('TGS_POS_SSO_SECRET') && TGS_POS_SSO_SECRET !== '')) { fwrite(STDERR, "Máy thử có hằng khoá SSO — bài kiểm cần đặt khoá thử qua option.\n"); exit(2); }
+// Vé thu ngân chỉ mang pos:sell khi gốc API máy bán là module /m (TGS_POS_React_Shell::default_perms) — máy thử chưa đặt thì đặt trỏ máy giả.
+if (!defined('TGS_POS_API_BASE')) define('TGS_POS_API_BASE', rtrim((string) getenv('G6B_STUB_URL'), '/') . '/api/v1/m');
+if (!preg_match('#/m/?$#', (string) TGS_POS_API_BASE)) { fwrite(STDERR, "TGS_POS_API_BASE của máy thử không phải module /m.\n"); exit(2); }
 $SITE = (int) (getenv('POS_SITE') ?: 2);
-if (!class_exists('TGS_Acc_Pos_Local') || !class_exists('TGS_Acc_Ketoan_Session') || !class_exists('TGS_POS_Local_Outbox') || !get_site($SITE)) { fwrite(STDERR, "Cần cầu nối bật + tgs_pos G6 + site $SITE.\n"); exit(2); }
+if (!class_exists('TGS_Acc_Pos_Local') || !class_exists('TGS_Acc_Ketoan_Session') || !TGS_Acc_Ketoan_Session::available() || !class_exists('TGS_POS_Local_Outbox') || !get_site($SITE)) { fwrite(STDERR, "Cần cầu nối bật + tgs_pos G6 + site $SITE.\n"); exit(2); }
 $L = 'TGS_Acc_Pos_Local';
 $SS = 'TGS_Acc_Ketoan_Session';
 $O = 'TGS_POS_Local_Outbox';
@@ -61,6 +65,10 @@ check('hạn phiên đọc từ JWT; không đọc được → 10 phút; tối 
 
 /* ---------------- dữ liệu ---------------- */
 $staff = g5_user('g6b_staff2', [$SITE => 'tmd_pos_user']);
+$outsider = g5_user('g6b_outsider', [$SITE => 'subscriber']); // không được dùng POS ở shop (SEC-07)
+$super = 0;
+foreach (get_super_admins() as $login) { $u = get_user_by('login', $login); if ($u) { $super = (int) $u->ID; break; } }
+$orig_warn = get_site_option(TGS_Acc_Ketoan_Session::WARN_OPTION, null);
 switch_to_blog($SITE);
 $CFG = TGS_Acc_Config::OPTION;
 $orig_cfg = TGS_Acc_Site::opt($SITE, $CFG, null);
@@ -85,10 +93,12 @@ $flush = static function () use ($wpdb) { // bỏ mọi phiên đệm của cầ
     foreach ((array) $wpdb->get_col("SELECT meta_key FROM {$wpdb->sitemeta} WHERE meta_key LIKE '_site_transient_tgs_acc_ss_%'") as $k) delete_site_transient(substr($k, strlen('_site_transient_')));
 };
 $orig_branch = TGS_Acc_Site::opt($SITE, 'tgs_acc_branch_code', null);
-if ((string) TGS_Acc_Source::shop_code($SITE) === '') TGS_Acc_Site::set($SITE, 'tgs_acc_branch_code', 'G6BTEST'); // site thử chưa nối chi nhánh → mã thử, dọn ở cuối
+// Site thử chưa nối chi nhánh ở cầu nối → lấy mã chi nhánh tgs_pos ghi lên vé (hoặc mã thử), dọn ở cuối. Hai bên phải cùng mã.
+if ((string) TGS_Acc_Source::shop_code($SITE) === '') TGS_Acc_Site::set($SITE, 'tgs_acc_branch_code', (string) (TGS_POS_React_Shell::branch_code($SITE) ?: 'G6BTEST'));
 $BR = strtoupper((string) TGS_Acc_Source::shop_code($SITE));
 echo "site $SITE · chi nhánh " . ($BR ?: '(trống)') . " · kế toán giả $STUB\n";
-check('site thử có mã chi nhánh (cần cho phiên / quét BH10 / ca)', $BR !== '');
+check('site thử có mã chi nhánh, cầu nối và vé tgs_pos cùng mã (cần cho phiên / quét BH10 / ca)', $BR !== '' && strtoupper((string) TGS_POS_React_Shell::branch_code($SITE)) === $BR,
+    (string) TGS_POS_React_Shell::branch_code($SITE));
 wp_clear_scheduled_hook($O::HOOK);
 g5_cleanup_shop();
 check('có bảng giá mặc định', g5_seed_shop($SITE) > 0);
@@ -97,31 +107,44 @@ $left = -1;
 
 try {
     $flush();
-    /* ---------------- 0. phiên Core ---------------- */
+    /* ---------------- 0. phiên thu ngân ---------------- */
     $connect(true);
     $sso(true);
-    $t = $SS::ticket($SITE, strtolower($BR), ['pos:sell', 'pos:report', 'pos:sell']);
-    [$tb, $ts] = explode('.', $t);
-    $cl = json_decode(base64_decode(strtr($tb, '-_', '+/')), true);
-    check('vé: chữ ký HMAC khoá chung, gắn chi nhánh shop (chữ hoa), chỉ quyền cần (bỏ pos:report — không gỡ phạm vi chi nhánh), hạn ≤ 2 phút, sub biz:…',
-        hash_equals(rtrim(strtr(base64_encode(hash_hmac('sha256', $tb, $SECRET, true)), '+/', '-_'), '='), $ts) && $cl['branch_code'] === $BR && $cl['perms'] === ['pos:sell']
-        && $cl['exp'] - $cl['iat'] <= 120 && preg_match('/^biz:[A-Za-z0-9_-]{1,64}$/', $cl['sub']) && strpos($cl['email'], '@') !== false && $cl['aud'] === TGS_Acc_Config::sso_aud(), wp_json_encode($cl));
-    $tok = $SS::token($SITE, $BR, ['pos:sell']);
-    $tok2 = $SS::token($SITE, $BR, ['pos:sell']);
-    check('đổi vé lấy phiên (khuôn { token }, không refreshTransport, không gửi khoá API); lần sau dùng phiên đệm', is_string($tok) && $tok === $tok2 && count($ssos()) === 1
-        && $ssos()[0]['sso']['refreshTransport'] === false && $ssos()[0]['sso']['key'] === false, wp_json_encode($ssos()));
-    check('bộ quyền khác → phiên khác', $SS::token($SITE, $BR, ['phieu-ban:read']) !== $tok && count($ssos()) === 2);
+    $b64 = static function ($x) { return json_decode(base64_decode(strtr($x, '-_', '+/')), true); };
+    $u0 = get_current_user_id();
+    $m = $SS::mint($SITE, $staff, ['pos:sell', 'pos:report']);
+    [$tb, $ts] = explode('.', is_array($m) ? $m['ticket'] : 'x.y');
+    $cl = $b64($tb);
+    check('vé = vé thu ngân của tgs_pos (sub wp:<id>, chữ ký khoá chung, hạn ≤ 60 giây, gắn chi nhánh shop), quyền thu hẹp về pos:sell', is_array($m)
+        && hash_equals(rtrim(strtr(base64_encode(hash_hmac('sha256', $tb, $SECRET, true)), '+/', '-_'), '='), $ts) && $cl['sub'] === 'wp:' . $staff && $cl['perms'] === ['pos:sell']
+        && strtoupper($cl['branch_code']) === $BR && $m['branch'] === $BR && $cl['exp'] - $cl['iat'] <= 60, wp_json_encode($cl));
+    check('ký vé xong trả lại người dùng + blog như cũ', get_current_user_id() === $u0 && get_current_blog_id() === $SITE);
+    if ($super) {
+        $ms = $SS::mint($SITE, $super, ['pos:sell']);
+        $cs = is_array($ms) ? $b64(explode('.', $ms['ticket'])[0]) : [];
+        check('quản trị mạng: vé KHÔNG mang pos:report (không gỡ phạm vi chi nhánh)', is_array($ms) && $cs['perms'] === ['pos:sell'], wp_json_encode($cs['perms'] ?? $ms));
+    }
+    $sx = $SS::mint($SITE, $outsider, ['pos:sell']);
+    $wn = $SS::warnings()[$SITE . ':' . $outsider] ?? null;
+    check('người không được dùng POS ở shop (SEC-07) → không có vé + cảnh báo quản trị mạng', is_wp_error($sx) && $sx->get_error_code() === 'KETOAN_SESSION_NO_TICKET'
+        && $wn && $wn['code'] === 'KETOAN_SESSION_NO_TICKET', is_wp_error($sx) ? $sx->get_error_code() : 'có vé');
+    ob_start(); wp_set_current_user($super); $SS::notice(); wp_set_current_user($u0); $html = (string) ob_get_clean();
+    check('màn quản trị mạng hiện cảnh báo (không lộ vé)', !$super || (strpos($html, 'người dùng #' . $outsider) !== false && strpos($html, $SECRET) === false));
+    check('người dùng không tồn tại / 0 → không có vé', is_wp_error($SS::mint($SITE, 0, ['pos:sell'])) && is_wp_error($SS::mint($SITE, 999999999, ['pos:sell'])));
+    $tok = $SS::token($SITE, $staff, ['pos:sell']);
+    $tok2 = $SS::token($SITE, $staff, ['pos:sell']);
+    check('đổi vé lấy phiên (thân chỉ { ticket }, không refreshTransport, không khoá API); lần sau dùng phiên đệm', is_array($tok) && $tok === $tok2 && count($ssos()) === 1
+        && $ssos()[0]['sso']['refreshTransport'] === false && $ssos()[0]['sso']['key'] === false && $ssos()[0]['sso']['wp_user_id'] === $staff, wp_json_encode($ssos()));
+    $tok = is_array($tok) ? $tok['token'] : '';
+    if ($super) check('người dùng khác → phiên khác (đệm theo blog + người dùng)', $SS::token($SITE, $super, ['pos:sell'])['token'] !== $tok && count($ssos()) === 2);
     $ctl['sso'] = 'e401'; $put();
     $flush();
-    $e1 = $SS::token($SITE, $BR, ['pos:sell']);
+    $e1 = $SS::token($SITE, $staff, ['pos:sell']);
     $n = count($ssos());
-    $e2 = $SS::token($SITE, $BR, ['pos:sell']);
-    check('đổi vé lỗi → nghỉ đổi vé (không gọi lại ngay — không đốt hạn mức đăng nhập sai theo IP)', is_wp_error($e1) && is_wp_error($e2) && $e2->get_error_code() === 'KETOAN_SESSION_BACKOFF' && count($ssos()) === $n);
+    $e2 = $SS::token($SITE, $staff, ['pos:sell']);
+    check('đổi vé lỗi → nghỉ đổi vé (không gọi lại ngay — không đốt hạn mức 30 lần / 15 phút / IP)', is_wp_error($e1) && is_wp_error($e2) && $e2->get_error_code() === 'KETOAN_SESSION_BACKOFF' && count($ssos()) === $n);
     $ctl['sso'] = 'ok'; $put();
     $flush();
-    $sso(false);
-    check('chưa đặt khoá chung SSO → không đổi được phiên, không gọi', $SS::token($SITE, $BR, ['pos:sell']) instanceof WP_Error && count($ssos()) === $n);
-    $sso(true);
 
     /* ---------------- 1. đường gửi ---------------- */
     $connect(false);
@@ -164,7 +187,8 @@ try {
     $due();
     $r = $O::run();
     check('một lượt: 3 gửi được (mới / trùng / chờ duyệt), 4 lỗi hẳn, 7 lỗi tạm', $r['sent'] === 3 && $r['dead'] === 4 && $r['retry'] === 7, wp_json_encode($r));
-    check('cả lượt dùng MỘT phiên pos:sell (đệm), không khoá API', count($ssos()) === $n0 + 1 && $ssos()[$n0]['sso']['perms'] === ['pos:sell']);
+    check('cả lượt dùng MỘT phiên pos:sell của thu ngân ghi đơn (đệm), không khoá API', count($ssos()) === $n0 + 1 && $ssos()[$n0]['sso']['perms'] === ['pos:sell']
+        && $ssos()[$n0]['sso']['wp_user_id'] === $staff);
     $rc = json_decode((string) $row('ok')['receipt'], true);
     check('biên nhận: orderCode = số WP (kế toán nhận nguyên số), outcome posted, không tiền / khách', $row('ok')['status'] === 'sent' && $rc['orderCode'] === $orders['ok']['code']
         && $rc['codeMatch'] === true && $rc['outcome'] === 'posted' && !isset($rc['total']) && strpos(wp_json_encode($rc), '238') === false, wp_json_encode($rc));
@@ -211,6 +235,16 @@ try {
     $x = $L::send('pos.order', json_decode((string) $row('ok')['payload'], true), $row('ok'));
     check('mất khoá SSO giữa chừng → lỗi tạm KETOAN_NOT_CONFIGURED', $x['ok'] === false && empty($x['permanent']) && strpos($x['error'], 'KETOAN_NOT_CONFIGURED') === 0, wp_json_encode($x));
     $sso(true);
+    // Thu ngân của đơn mất quyền POS ở shop (SEC-07) → không gửi, dòng chờ (lỗi tạm), cảnh báo quản trị mạng.
+    $ok_row = $row('ok');
+    $wpdb->update($A::table('local_orders'), ['user_id' => $outsider], ['order_id' => $orders['ok']['id']]);
+    $n2 = count($ssos());
+    $x = $L::send('pos.order', json_decode((string) $ok_row['payload'], true), $ok_row);
+    check('thu ngân của đơn = người ghi đơn (tgs_pos_local_orders); mất quyền POS → lỗi tạm KETOAN_SESSION_NO_TICKET, không đổi vé',
+        $L::cashier_of($SITE, $orders['ok']['id']) === $outsider && $x['ok'] === false && empty($x['permanent']) && strpos($x['error'], 'KETOAN_SESSION_NO_TICKET') === 0 && count($ssos()) === $n2, wp_json_encode($x));
+    $wpdb->update($A::table('local_orders'), ['user_id' => $staff], ['order_id' => $orders['ok']['id']]);
+    $pl = json_decode((string) $ok_row['payload'], true);
+    check('không có dòng đơn → thu ngân theo order.cashierId user:<id>', $L::cashier_of($SITE, 'khong-co-don-nay', $pl) === $staff);
     $ctl['revoke'] = [];
     $put();
 
@@ -233,13 +267,27 @@ try {
     ];
     $put();
     TGS_Acc_Site::del($SITE, $L::SWEEP_OPTION);
+    $c0 = count($calls());
+    $s = $L::bh10_sweep($SITE, $today);
+    $kl = array_values(array_filter(array_slice($calls(), $c0), static function ($c) { return $c['path'] === '/api/v1/m/phieu-ban/docs'; }));
+    check('quét BH10 chưa chốt xác thực: gọi bằng khoá website → 403, báo auth_pending, không ghi gì, con trỏ không tiến', $s['ok'] === false && !empty($s['auth_pending'])
+        && !empty($s['hint']) && $s['applied'] === 0 && count($kl) === 1 && $kl[0]['auth'] === 'key' && strpos(implode(' ', $s['errors']), 'HTTP 403') !== false
+        && !isset($L::sweep_state($SITE)['cursor']), wp_json_encode($s, JSON_UNESCAPED_UNICODE));
+    // Logic quét kiểm qua bộ lọc tgs_acc_bh10_client với phiên phieu-ban:read do BÀI KIỂM tự ký (đứng thay cách xác thực sẽ chốt).
+    $tb = rtrim(strtr(base64_encode(wp_json_encode(['sub' => 'wp:' . $staff, 'email' => 'g6b@example.test', 'perms' => ['phieu-ban:read'], 'branch_code' => $BR,
+        'aud' => TGS_Acc_Config::sso_aud(), 'iat' => time(), 'exp' => time() + 60, 'nonce' => wp_generate_password(12, false)])), '+/', '-_'), '=');
+    $sr = TGS_Acc_Api_Client::raw($STUB, '')->post_public('/api/v1/auth/wp-sso', ['ticket' => $tb . '.' . rtrim(strtr(base64_encode(hash_hmac('sha256', $tb, $SECRET, true)), '+/', '-_'), '=')]);
+    $bh10_tok = is_array($sr) ? (string) ($sr['token'] ?? '') : '';
+    $bh10_client = static function () use ($STUB, $bh10_tok) { return TGS_Acc_Api_Client::session($STUB, $bh10_tok); };
+    add_filter('tgs_acc_bh10_client', $bh10_client);
+    check('bài kiểm có phiên phieu-ban:read để kiểm logic quét', $bh10_tok !== '');
     $snap_ok = $wpdb->get_results($wpdb->prepare("SELECT * FROM {$wpdb->prefix}local_ledger WHERE local_ledger_source_id = %s ORDER BY local_ledger_id", 'pg:' . $orders['ok']['id']), ARRAY_A);
     $c0 = count($calls());
     $s = $L::bh10_sweep($SITE, $today);
     $sw = array_slice($calls(), $c0);
     $lists = array_values(array_filter($sw, static function ($c) { return $c['path'] === '/api/v1/m/phieu-ban/docs'; }));
     $details = array_values(array_filter($sw, static function ($c) { return strpos($c['path'], '/api/v1/m/phieu-ban/docs/') === 0; }));
-    check('quét: 4 danh sách (bán / trả × đã ghi sổ / đã huỷ), pageSize 500, đúng chi nhánh, phiên phieu-ban:read (Bearer)', count($lists) === 4
+    check('quét: 4 danh sách (bán / trả × đã ghi sổ / đã huỷ), pageSize 500, đúng chi nhánh, client của bộ lọc tgs_acc_bh10_client', count($lists) === 4
         && count(array_filter($lists, static function ($c) use ($BR) { return $c['q']['pageSize'] === '500' && $c['q']['branchCodes'] === $BR && $c['auth'] === 'bearer'; })) === 4
         && array_column(array_column($lists, 'q'), 'status') === ['approved', 'cancelled', 'approved', 'cancelled'] && array_column(array_column($lists, 'q'), 'docType') === ['sale', 'sale', 'sale_return', 'sale_return'], wp_json_encode(array_column($lists, 'q')));
     check('chi tiết chỉ đọc cho phiếu chưa có bản sao (/docs/:id)', count($details) === 4, wp_json_encode(array_column($details, 'path')));
@@ -275,10 +323,10 @@ try {
     check('danh sách lỗi → quét chưa xong, con trỏ giữ nguyên', $s['ok'] === false && $s['errors'] && ($L::sweep_state($SITE)['cursor'] ?? '') === $today, wp_json_encode($s));
     $ctl['docs_mode'] = 'ok';
     $put();
-    $sso(false);
+    $connect(false);
     $s = $L::bh10_sweep($SITE, $today);
-    check('chưa có khoá SSO → bỏ qua quét (not_connected)', ($s['skipped_reason'] ?? '') === 'not_connected');
-    $sso(true);
+    if ($can_off) check('chưa nối kế toán → bỏ qua quét (not_connected)', ($s['skipped_reason'] ?? '') === 'not_connected');
+    $connect(true);
     $n = count($calls());
     TGS_POS_Local_Reconcile::run($today);
     check('đối soát hằng đêm của tgs_pos bắn móc → cầu nối quét (lưu kết quả ngày, phiếu 10 về)', ($L::sweep_state($SITE)['last']['date'] ?? '') === $today && count($calls()) > $n
@@ -286,13 +334,21 @@ try {
     if (class_exists('TGS_Acc_Cli') && method_exists('TGS_Acc_Cli', 'bh10_sweep')) {
         check('lệnh tay wp tgs-acc bh10-sweep có (@subcommand bh10-sweep)', strpos((string) (new ReflectionMethod('TGS_Acc_Cli', 'bh10_sweep'))->getDocComment(), '@subcommand bh10-sweep') !== false);
     }
+    remove_filter('tgs_acc_bh10_client', $bh10_client);
 
     /* ---------------- 3. ca kế toán khi đổi nguồn ---------------- */
     $shift_calls = static function () use ($calls) { return array_values(array_filter($calls(), static function ($c) { return $c['path'] === '/api/v1/m/pos/shifts/current'; })); };
     $ctl['shift'] = 'none'; $put();
     check('kế toán không có ca mở → false', $L::shift_open(false, $SITE, 'local', 'ketoan') === false);
     $last = $shift_calls();
-    check('hỏi đúng chi nhánh của shop, bằng phiên pos:sell', ($last[count($last) - 1]['q']['branch'] ?? '') === $BR && $last[count($last) - 1]['auth'] === 'bearer');
+    check('hỏi đúng chi nhánh của shop (chi nhánh trên vé), bằng phiên pos:sell của người đang đổi nguồn', ($last[count($last) - 1]['q']['branch'] ?? '') === $BR
+        && $last[count($last) - 1]['auth'] === 'bearer' && strtoupper((string) $last[count($last) - 1]['branch']) === $BR);
+    wp_set_current_user(0);
+    $k0 = count($shift_calls());
+    check('không có người dùng hiện tại (cron / CLI) → chưa biết → chặn, không hỏi', $L::shift_open(false, $SITE, 'local', 'ketoan') === true && count($shift_calls()) === $k0);
+    wp_set_current_user($outsider);
+    check('người đổi nguồn không lấy được vé ở shop → chưa biết → chặn', $L::shift_open(false, $SITE, 'local', 'ketoan') === true);
+    wp_set_current_user($staff);
     $ctl['shift'] = 'open'; $put();
     check('kế toán có ca mở → true', $L::shift_open(false, $SITE, 'local', 'ketoan') === true);
     $k = count($shift_calls());
@@ -309,8 +365,6 @@ try {
     $connect(false);
     if ($can_off) check('chưa nối kế toán → giữ kết quả ca WP (false), không hỏi', $L::shift_open(false, $SITE, 'local', 'ketoan') === false);
     $connect(true);
-    $super = 0;
-    foreach (get_super_admins() as $login) { $u = get_user_by('login', $login); if ($u) { $super = (int) $u->ID; break; } }
     $ctl['shift'] = 'open'; $put();
     $r = TGS_POS_Source_Mode::set($SITE, 'ketoan', $super);
     check('đổi nguồn local → ketoan khi kế toán còn ca mở → tgs_pos từ chối 409', is_wp_error($r) && $r->get_error_code() === 'tgs_pos_source_mode_shift_open' && TGS_POS_Source_Mode::get($SITE) === 'local', is_wp_error($r) ? $r->get_error_code() : wp_json_encode($r));
@@ -321,7 +375,7 @@ try {
     /* ---------------- không lộ khoá / phiên ---------------- */
     $log = (string) @file_get_contents(WP_CONTENT_DIR . '/debug.log');
     $mine = implode("\n", array_filter(explode("\n", $log), static function ($l) { return strpos($l, '[tgs_acc_session]') !== false || strpos($l, '[tgs_acc_pos_local]') !== false; }));
-    check('nhật ký cầu nối không chứa vé / phiên / khoá chung', strpos($mine, $SECRET) === false && strpos($mine, (string) $tok) === false && strpos($mine, 'Bearer') === false);
+    check('nhật ký cầu nối không chứa vé / phiên / khoá chung', strpos($mine, $SECRET) === false && ($tok === '' || strpos($mine, (string) $tok) === false) && strpos($mine, 'Bearer') === false);
 } finally {
     /* ---------------- dọn ---------------- */
     $flush();
@@ -339,10 +393,12 @@ try {
     if ($orig_bt === null) $wpdb->query($wpdb->prepare("DELETE FROM {$wpdb->options} WHERE option_name = %s", 'tgs_pos_sale_seq_bt'));
     else { $wpdb->update($wpdb->options, ['option_value' => $orig_bt], ['option_name' => 'tgs_pos_sale_seq_bt']); wp_cache_delete('tgs_pos_sale_seq_bt', 'options'); }
     g5_mode($SITE, $orig_mode);
+    $orig_warn === null ? delete_site_option(TGS_Acc_Ketoan_Session::WARN_OPTION) : update_site_option(TGS_Acc_Ketoan_Session::WARN_OPTION, $orig_warn);
     $left = (int) $wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->prefix}local_ledger WHERE local_ledger_code LIKE 'G5T%' OR local_ledger_source_id LIKE 'pg:a5e%'");
     restore_current_blog();
     require_once ABSPATH . 'wp-admin/includes/ms.php';
     wpmu_delete_user($staff);
+    wpmu_delete_user($outsider);
 }
 check('dọn: không còn phiếu thử, trả lại cấu hình kết nối + khoá SSO + nguồn của site', $left === 0 && TGS_Acc_Site::opt($SITE, $CFG, null) === $orig_cfg && get_site_option($CFG, null) === $orig_net, "left=$left");
 g5_done();

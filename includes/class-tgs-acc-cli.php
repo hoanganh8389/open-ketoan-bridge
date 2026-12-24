@@ -683,7 +683,8 @@ class TGS_Acc_Cli
     // [2026-12-24 Nguyễn Văn Thủy] G6b — quét BH10 / BH11 kế toán lập về sổ shop bằng tay (cùng đường quét hằng đêm) (đóng góp)
     /**
      * Quét phiếu bán (BH10) / phiếu trả (BH11) kế toán đã ghi sổ cho chi nhánh của shop về bản sao local_ledger — cùng đường quét hằng đêm
-     * (TGS_Acc_Pos_Local::bh10_sweep: phiên phieu-ban:read, hộp nhận, luật G2). Gửi lại bao nhiêu lần cũng không ghi trùng.
+     * (TGS_Acc_Pos_Local::bh10_sweep: cần phieu-ban:read, hộp nhận, luật G2). Gửi lại bao nhiêu lần cũng không ghi trùng.
+     * Chưa chốt cách xác thực quét BH10 → kế toán trả 403, lệnh báo "chờ chốt xác thực" và thoát mã 1 (con trỏ không tiến).
      *
      * ## OPTIONS
      * --shop=<id>
@@ -721,6 +722,9 @@ class TGS_Acc_Cli
             $keys = ['date', 'from', 'to', 'branch', 'fetched', 'present', 'applied', 'returns', 'cancelled', 'held', 'refused', 'skipped', 'failed'];
             WP_CLI\Utils\format_items('table', [array_intersect_key($s + array_fill_keys($keys, ''), array_flip($keys))], $keys);
             foreach ((array) ($s['errors'] ?? []) as $e) WP_CLI::warning((string) $e);
+        }
+        if (!empty($s['hint'])) {
+            WP_CLI::warning((string) $s['hint']);
         }
         if (isset($s['skipped_reason'])) {
             WP_CLI::warning('Bỏ qua: ' . $s['skipped_reason']);

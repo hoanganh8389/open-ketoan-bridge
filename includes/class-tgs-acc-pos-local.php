@@ -4,26 +4,32 @@
  * kế toán nhận qua hộp thư đi và chỉ trả biên nhận).
  *
  * tgs_pos (lớp dưới) mở ba móc; cầu nối (lớp trên) gắn vào. Cầu nối tắt / chưa nối kế toán → tgs_pos vẫn bán (P-0): hộp thư nằm chờ,
- * đối soát vẫn chạy, đổi nguồn chỉ xét ca WP. Lớp này KHÔNG gọi lớp / hàm nào của tgs_pos — chỉ nhận tham số của móc.
+ * đối soát vẫn chạy, đổi nguồn chỉ xét ca WP. Lớp này chỉ dùng tgs_pos qua tham số của móc, bảng tgs_pos_local_orders (đọc thu ngân của
+ * đơn) và vé thu ngân TGS_POS_React_Shell::ticket() (qua TGS_Acc_Ketoan_Session, có class_exists / method_exists).
  *
- * XÁC THỰC (chốt anh Hoàng 24/12, NT-BH-140 §5 hướng (a)): khoá API website (documents:write) KHÔNG có pos:sell / phieu-ban:read và KHÔNG
- * được mở rộng → cả ba việc gọi bằng PHIÊN Core của cầu nối (TGS_Acc_Ketoan_Session: vé WordPress gắn chi nhánh của shop, chỉ quyền cần
- * dùng, đổi ở /api/v1/auth/wp-sso, đệm theo blog + chi nhánh, đổi lại khi 401). "Đã nối" = blog có URL + khoá kế toán VÀ mạng có khoá
- * chung đăng nhập WordPress (WP_SSO_SECRET).
+ * XÁC THỰC (chốt anh Hoàng 24/12, NT-BH-140 §5 hướng (a); luồng máy chủ kế toán xác nhận 24/12): khoá API website (documents:write) KHÔNG có
+ * pos:sell / phieu-ban:read và KHÔNG được mở rộng.
+ *   - Gửi đơn + hỏi ca: PHIÊN của thu ngân (TGS_Acc_Ketoan_Session: vé thu ngân của tgs_pos thu hẹp về pos:sell, gắn chi nhánh của shop,
+ *     đổi ở /api/v1/auth/wp-sso, đệm theo blog + người dùng, đổi lại khi 401). Gửi đơn: thu ngân = người ghi đơn (tgs_pos_local_orders.
+ *     user_id, hoặc order.cashierId `user:<id>`). Hỏi ca: người đang đổi nguồn (quản trị mạng).
+ *   - Quét BH10: vé thu ngân KHÔNG mang phieu-ban:read → CHƯA có cách xác thực (anh Hoàng đang chốt). Tạm gọi bằng khoá website như cũ
+ *     (sẽ 403 tới khi chốt; lượt quét báo `auth_pending`, con trỏ giữ nguyên). Bộ lọc `tgs_acc_bh10_client` cho gắn client khác khi chốt.
+ * "Đã nối" (gắn đường gửi) = blog có URL + khoá kế toán VÀ có khoá chung ký vé (TGS_POS_SSO_SECRET / WP_SSO_SECRET của cầu nối) VÀ tgs_pos
+ * có hàm ký vé thu ngân.
  *
  * 1. Bộ lọc `tgs_pos_local_outbox_transport` → đường gửi send(): dòng hộp thư topic `pos.order` → POST /api/v1/m/pos/orders
- *    (phiên pos:sell). Thân = payload.draft NGUYÊN VẸN (số WP `reservedCode`, `offlineCreatedAt`, `branchCode`, `shiftId`) + `codeSource: "wp"`
+ *    (phiên thu ngân, pos:sell). Thân = payload.draft NGUYÊN VẸN (số WP `reservedCode`, `offlineCreatedAt`, `branchCode`, `shiftId`) + `codeSource: "wp"`
  *    (NT-BH-140: kế toán dùng nguyên số WP, nâng bộ đếm). Header Idempotency-Key `pos-order:<id đơn>` + X-Branch. Chưa nối hoặc shop
  *    đang tạm dừng (wp tgs-acc pause) → KHÔNG gắn (dòng chờ, không tính lần thử; tgs_pos ghi NO_TRANSPORT).
  *    Kết quả (classify(), NT-BH-140 §5):
  *      2xx (đơn mới / đơn cũ khi gửi lại)               → ok + biên nhận {orderId, orderCode, outcome, docKey?, reservedCode, codeMatch, at}
  *      mất mạng / quá giờ / không phải JSON / 5xx / 401 / 403 / 408 / 425 / 429 / blog chưa nối / PERIOD_LOCKED / POSTING_FAILED /
- *      POS_CODE_TAKEN KHÔNG có codeSource                → lỗi tạm (tgs_pos thử lại có giãn cách)
+ *      POS_CODE_TAKEN KHÔNG có codeSource / không lấy được vé thu ngân (SEC-07, + cảnh báo quản trị mạng) → lỗi tạm (thử lại có giãn cách)
  *      POS_CODE_TAKEN + codeSource 'wp' (số WP trùng đơn khác), POS_ORDER_ID_REUSED, 400 / 422 VALIDATION_ERROR, 4xx khác → lỗi hẳn (dead)
  *    Lỗi ghi vào hộp thư / nhật ký CHỈ mã lỗi, HTTP, lý do, codeSource, id dòng / id đơn — không số tiền, không khách, không thân.
  *
- * 2. Móc `tgs_pos_local_reconcile_bh10_sweep` (blog, ngày) → bh10_sweep() (cũng chạy tay: wp tgs-acc bh10-sweep --shop= --date=), phiên
- *    phieu-ban:read: GET /api/v1/m/phieu-ban/docs?docType=sale|sale_return&status=approved|cancelled&branchCodes=&from=&to=&pageSize=500
+ * 2. Móc `tgs_pos_local_reconcile_bh10_sweep` (blog, ngày) → bh10_sweep() (cũng chạy tay: wp tgs-acc bh10-sweep --shop= --date=), cần
+ *    phieu-ban:read (xem XÁC THỰC): GET /api/v1/m/phieu-ban/docs?docType=sale|sale_return&status=approved|cancelled&branchCodes=&from=&to=&pageSize=500
  *    (meta.total lật trang), từ con trỏ (ngày chứng từ) lùi số ngày cửa sổ G2 (TGS_Acc_Ledger_Guard window_days) tới ngày đối soát — phiếu
  *    ngày cũ duyệt muộn mang ngày cũ nên luôn quét lại vài ngày gần nhất, khử trùng theo khoá pg:<id>. Phiếu đã ghi sổ mà website chưa có
  *    bản sao → đọc chi tiết GET /docs/:id → sự kiện phieu-ban.doc.recorded (id `bh10-sweep:<docId>:approved`; phiếu trả gắn phiếu gốc theo
@@ -33,7 +39,7 @@
  *    lỗi. Kết quả lưu option của blog `tgs_acc_bh10_sweep` + action `tgs_acc_bh10_sweep_done`.
  *
  * 3. Bộ lọc `tgs_pos_source_mode_shift_open` (bool $open, blog, cũ, mới) → shift_open(): ca WP đã mở → giữ true. Không thì hỏi kế toán
- *    GET /api/v1/m/pos/shifts/current?branch= (phiên pos:sell, chờ 8 giây): data null → không có ca; có ca → true. Blog chưa nối kế toán →
+ *    GET /api/v1/m/pos/shifts/current?branch= (phiên pos:sell của người đang đổi nguồn, chờ 8 giây): data null → không có ca; có ca → true. Blog chưa nối kế toán →
  *    giữ nguyên $open. Kế toán không trả lời / lỗi / không đổi được phiên / thiếu mã chi nhánh / shop tạm dừng = "chưa biết": tgs_pos chỉ
  *    nhận bool → "chưa biết" = true (CHẶN đổi, chốt 24/12) — bộ lọc `tgs_acc_shift_open_unknown` hoặc hằng TGS_ACC_SHIFT_UNKNOWN_ALLOW=true
  *    cho đổi khi chưa biết (quản trị mạng tự chịu).
@@ -59,9 +65,8 @@ final class TGS_Acc_Pos_Local
     const SWEEP_OPTION = 'tgs_acc_bh10_sweep';
     /** Mã lỗi / lý do kế toán coi là tạm thời (kỳ khoá, định khoản lỗi) — NT-BH-140 §5: pending + giãn cách. */
     const TEMP_CODES = ['PERIOD_LOCKED', 'POSTING_FAILED'];
-    /** Quyền phiên cho từng việc (TGS_Acc_Ketoan_Session) — không mở rộng khoá website. */
+    /** Quyền phiên thu ngân cho gửi đơn / hỏi ca (TGS_Acc_Ketoan_Session thu hẹp vé về đúng bộ này) — không mở rộng khoá website. */
     const PERMS_SELL = ['pos:sell'];
-    const PERMS_BH10 = ['phieu-ban:read'];
     /** Loại phiếu quét: bán (BH10) + trả (BH11). */
     const SWEEP_KINDS = ['sale', 'sale_return'];
 
@@ -72,11 +77,25 @@ final class TGS_Acc_Pos_Local
         add_filter('tgs_pos_source_mode_shift_open', [__CLASS__, 'shift_open'], 10, 4);
     }
 
-    /** Blog đã nối kế toán (URL + khoá) VÀ có khoá chung đăng nhập WordPress để đổi vé lấy phiên (TGS_Acc_Ketoan_Session). */
+    /** Blog đã nối kế toán (URL + khoá) VÀ ký được vé thu ngân để đổi phiên (khoá chung SSO + hàm vé của tgs_pos). */
     private static function connected($blog_id)
     {
-        return class_exists('TGS_Acc_Config') && class_exists('TGS_Acc_Ketoan_Session') && TGS_Acc_Config::ready_for((int) $blog_id)
-            && (string) TGS_Acc_Config::sso_secret() !== '';
+        $secret = (defined('TGS_POS_SSO_SECRET') && (string) TGS_POS_SSO_SECRET !== '') || (string) TGS_Acc_Config::sso_secret() !== '';
+        return class_exists('TGS_Acc_Config') && class_exists('TGS_Acc_Ketoan_Session') && TGS_Acc_Ketoan_Session::available()
+            && TGS_Acc_Config::ready_for((int) $blog_id) && $secret;
+    }
+
+    /** Thu ngân của đơn: tgs_pos_local_orders.user_id → order.cashierId `user:<id>` → 0. */
+    public static function cashier_of($blog, $order_id, array $payload = [])
+    {
+        global $wpdb;
+        $t = $wpdb->get_blog_prefix((int) $blog) . 'tgs_pos_local_orders';
+        if ((string) $order_id !== '' && $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $t)) === $t) {
+            $u = (int) $wpdb->get_var($wpdb->prepare("SELECT user_id FROM {$t} WHERE order_id = %s", (string) $order_id));
+            if ($u > 0) return $u;
+        }
+        $cid = (string) ($payload['order']['cashierId'] ?? '');
+        return preg_match('/^user:(\d+)$/', $cid, $m) ? (int) $m[1] : 0;
     }
 
     private static function branch_of($blog_id)
@@ -120,17 +139,16 @@ final class TGS_Acc_Pos_Local
         if (!self::connected($blog)) {
             return self::fail($oid, $id, ['ok' => false, 'error' => 'KETOAN_NOT_CONFIGURED: blog chưa có URL / khoá kế toán / khoá đăng nhập WordPress']);
         }
-        $branch = strtoupper(trim((string) ($draft['branchCode'] ?? ''))) ?: self::branch_of($blog);
+        $user = self::cashier_of($blog, $id, $payload);
         // NT-BH-140: thân = payload.draft nguyên vẹn + codeSource "wp" (kế toán dùng nguyên số WP, nâng bộ đếm; vắng trường = đánh lại số).
         $body = $draft;
         $body['codeSource'] = 'wp';
-        $headers = ['Idempotency-Key' => 'pos-order:' . $id];
-        if ($branch !== '') $headers['X-Branch'] = $branch;
         $keep = TGS_Acc_Api_Client::$request_timeout;
         TGS_Acc_Api_Client::$request_timeout = max(1, (int) apply_filters('tgs_acc_pos_local_send_timeout', self::SEND_TIMEOUT));
         try {
-            $res = TGS_Acc_Ketoan_Session::call($blog, $branch, self::PERMS_SELL, static function (TGS_Acc_Api_Client $c) use ($headers, $body) {
-                return $c->with_headers($headers)->post_json(self::ORDERS_PATH, $body);
+            // Phiên thu ngân khoá theo chi nhánh của vé → X-Branch = chi nhánh trên vé (chi nhánh khác → 403 BRANCH_OUT_OF_SCOPE).
+            $res = TGS_Acc_Ketoan_Session::call($blog, $user, self::PERMS_SELL, static function (TGS_Acc_Api_Client $c, $branch) use ($id, $body) {
+                return $c->with_headers(['Idempotency-Key' => 'pos-order:' . $id, 'X-Branch' => $branch])->post_json(self::ORDERS_PATH, $body);
             });
         } finally {
             TGS_Acc_Api_Client::$request_timeout = $keep;
@@ -229,7 +247,7 @@ final class TGS_Acc_Pos_Local
         $date = is_string($date) && preg_match('/^\d{4}-\d{2}-\d{2}$/', $date) ? $date : current_time('Y-m-d');
         $sum = ['date' => $date, 'blog' => $blog, 'at' => gmdate('Y-m-d\TH:i:s\Z'), 'ok' => false, 'fetched' => 0, 'present' => 0, 'held' => 0,
             'applied' => 0, 'returns' => 0, 'cancelled' => 0, 'skipped' => 0, 'refused' => 0, 'failed' => 0, 'errors' => []];
-        if (!self::connected($blog) || self::paused($blog)) {
+        if (!TGS_Acc_Config::ready_for($blog) || self::paused($blog)) {
             $sum['skipped_reason'] = self::paused($blog) ? 'paused' : 'not_connected';
             return self::sweep_save($blog, $sum, null);
         }
@@ -243,6 +261,7 @@ final class TGS_Acc_Pos_Local
         [$from, $to] = self::sweep_range($date, $state['cursor'] ?? '', $window);
         $sum += ['from' => $from, 'to' => $to, 'branch' => $branch];
         $complete = true;
+        $client = self::sweep_client($blog);
         $keep = TGS_Acc_Api_Client::$request_timeout;
         TGS_Acc_Api_Client::$request_timeout = self::SWEEP_TIMEOUT;
         try {
@@ -250,7 +269,7 @@ final class TGS_Acc_Pos_Local
             // chi tiết từng phiếu qua /docs/:id; cả phiếu bán (sale, BH10) lẫn phiếu trả (sale_return, BH11).
             foreach (self::SWEEP_KINDS as $kind) {
                 foreach (['approved', 'cancelled'] as $status) {
-                    if (!self::sweep_list($blog, $branch, $kind, $status, $from, $to, $sum)) {
+                    if (!self::sweep_list($client, $blog, $branch, $kind, $status, $from, $to, $sum)) {
                         $complete = false;
                         break 2;
                     }
@@ -259,26 +278,44 @@ final class TGS_Acc_Pos_Local
         } finally {
             TGS_Acc_Api_Client::$request_timeout = $keep;
         }
+        if (!empty($sum['auth_pending'])) {
+            $sum['hint'] = 'Kế toán từ chối quyền đọc BH10 (khoá website không có phieu-ban:read) — chờ chốt cách xác thực cho quét BH10';
+        }
         $sum['ok'] = $complete && $sum['failed'] === 0;
         return self::sweep_save($blog, $sum, $complete ? max($date, (string) ($state['cursor'] ?? '')) : null);
     }
 
+    /**
+     * Client đọc BH10. Chưa chốt cách xác thực (vé thu ngân không mang phieu-ban:read) → khoá website như cũ (403 tới khi chốt). Bộ lọc
+     * `tgs_acc_bh10_client` (TGS_Acc_Api_Client, blog) cho gắn client khác.
+     */
+    private static function sweep_client($blog)
+    {
+        $c = apply_filters('tgs_acc_bh10_client', TGS_Acc_Api_Client::for_blog((int) $blog), (int) $blog);
+        return $c instanceof TGS_Acc_Api_Client ? $c : TGS_Acc_Api_Client::for_blog((int) $blog);
+    }
+
+    private static function sweep_error(array &$sum, $label, WP_Error $e)
+    {
+        $d = $e->get_error_data();
+        if (is_array($d) && in_array((int) ($d['status'] ?? 0), [401, 403], true)) $sum['auth_pending'] = true;
+        $sum['errors'][] = $label . ' ' . self::classify($e)['error'];
+    }
+
     /** Một danh sách (loại × trạng thái), lật hết trang. @return bool đọc hết không lỗi */
-    private static function sweep_list($blog, $branch, $kind, $status, $from, $to, array &$sum)
+    private static function sweep_list(TGS_Acc_Api_Client $client, $blog, $branch, $kind, $status, $from, $to, array &$sum)
     {
         for ($page = 1; $page <= self::SWEEP_MAX_PAGES; $page++) {
             $q = ['docType' => $kind, 'status' => $status, 'branchCodes' => $branch, 'from' => $from, 'to' => $to, 'page' => $page, 'pageSize' => self::SWEEP_PAGE];
-            $res = TGS_Acc_Ketoan_Session::call($blog, $branch, self::PERMS_BH10, static function (TGS_Acc_Api_Client $c) use ($q) {
-                return $c->get(self::DOCS_PATH, $q);
-            });
+            $res = $client->get(self::DOCS_PATH, $q);
             if (is_wp_error($res)) {
-                $sum['errors'][] = $kind . '/' . $status . ' ' . self::classify($res)['error'];
+                self::sweep_error($sum, $kind . '/' . $status, $res);
                 return false;
             }
             $rows = array_values(array_filter((array) $res['data'], 'is_array'));
             foreach ($rows as $doc) {
                 $sum['fetched']++;
-                if (!self::sweep_one($blog, $branch, $kind, $doc, $sum)) return false;
+                if (!self::sweep_one($client, $blog, $branch, $kind, $doc, $sum)) return false;
             }
             $total = (int) ($res['meta']['total'] ?? 0);
             if (count($rows) < self::SWEEP_PAGE || ($total > 0 && $page * self::SWEEP_PAGE >= $total)) return true;
@@ -304,7 +341,7 @@ final class TGS_Acc_Pos_Local
     }
 
     /** @return bool false = lỗi đọc chi tiết (dừng lượt, con trỏ giữ nguyên) */
-    private static function sweep_one($blog, $branch, $kind, array $row, array &$sum)
+    private static function sweep_one(TGS_Acc_Api_Client $client, $blog, $branch, $kind, array $row, array &$sum)
     {
         $id = (string) ($row['id'] ?? '');
         $status = (string) ($row['status'] ?? '');
@@ -319,11 +356,9 @@ final class TGS_Acc_Pos_Local
         if ($status === 'approved') {
             if ($mirrored) { $sum['present']++; return true; }
             if (array_intersect(TGS_Acc_Ketoan_Events::subject_statuses($subject), ['held', 'ignored', 'refused'])) { $sum['held']++; return true; }
-            $doc = TGS_Acc_Ketoan_Session::call($blog, $branch, self::PERMS_BH10, static function (TGS_Acc_Api_Client $c) use ($id) {
-                return $c->get(self::DOCS_PATH . '/' . rawurlencode($id));
-            });
+            $doc = $client->get(self::DOCS_PATH . '/' . rawurlencode($id));
             if (is_wp_error($doc)) {
-                $sum['errors'][] = substr($id, 0, 36) . ' ' . self::classify($doc)['error'];
+                self::sweep_error($sum, substr($id, 0, 36), $doc);
                 return false;
             }
             $doc = is_array($doc['data'] ?? null) ? $doc['data'] : [];
@@ -377,16 +412,19 @@ final class TGS_Acc_Pos_Local
     /* 3. Ca kế toán khi đổi nguồn                                         */
     /* ------------------------------------------------------------------ */
 
-    /** Ca kế toán của shop: true | false | null (chưa biết). Blog chưa nối kế toán → false. */
-    public static function accounting_shift_open($blog_id)
+    /**
+     * Ca kế toán của shop: true | false | null (chưa biết). Blog chưa nối kế toán → false. Hỏi bằng phiên của người đang đổi nguồn
+     * ($user, mặc định người dùng hiện tại); không có người dùng / người đó không lấy được vé ở shop → chưa biết.
+     */
+    public static function accounting_shift_open($blog_id, $user = null)
     {
         $blog = (int) $blog_id;
         if (!TGS_Acc_Config::ready_for($blog)) return false; // chưa nối kế toán: không có ca kế toán
         if (!self::connected($blog) || self::paused($blog)) return null; // nối mà không đổi được phiên / tạm dừng: chưa biết
-        $branch = self::branch_of($blog);
-        if ($branch === '') return null;
-        $res = TGS_Acc_Ketoan_Session::call($blog, $branch, self::PERMS_SELL, static function (TGS_Acc_Api_Client $c) use ($branch) {
-            return $c->quick_get(self::SHIFT_PATH, ['branch' => $branch]);
+        $user = $user === null ? (int) get_current_user_id() : (int) $user;
+        if ($user <= 0) return null;
+        $res = TGS_Acc_Ketoan_Session::call($blog, $user, self::PERMS_SELL, static function (TGS_Acc_Api_Client $c, $branch) {
+            return $c->with_headers(['X-Branch' => $branch])->quick_get(self::SHIFT_PATH, ['branch' => $branch]);
         });
         if (is_wp_error($res)) {
             error_log(sprintf('[tgs_acc_pos_local] hỏi ca kế toán site %d: %s', $blog, self::classify($res)['error']));
