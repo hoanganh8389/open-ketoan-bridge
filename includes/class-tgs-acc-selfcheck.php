@@ -13,6 +13,7 @@
  *   SC-4  quyền của khoá                      SC-10 hàng chờ + trạng thái + lịch cron của site chính (OKT-MT-3)
  *   SC-5  phương thức thanh toán              SC-11 đồng hồ
  *   SC-6  mã thuế                             SC-12 đối chiếu chứng từ + tồn (OKT-H4, TGS_Acc_Reconcile; tối đa vàng)
+ *                                             SC-13 mã chi nhánh tgs_pos (vé máy bán / vé quét BH10) trùng mã của cầu nối (G6b; tối đa vàng)
  *
  * @package tgs_accounting_bridge
  */
@@ -64,6 +65,22 @@ class TGS_Acc_Selfcheck
             self::add($c, 'SC-0b', 'warn', 'Chưa khai mô hình triển khai — máy chủ bizcity đặt hằng TGS_ACC_DEPLOYMENT = bizcity; tự cài nhiều cửa hàng chọn ở Cổng kế toán → Cài đặt (hoặc wp tgs-acc profile --set=chain)', ['profile' => '', 'source' => $src]);
         } else {
             self::add($c, 'SC-0b', 'pass', 'Mô hình: ' . (class_exists('TGS_Acc_Profile') ? TGS_Acc_Profile::label($profile) : $profile) . ' (' . ['constant' => 'hằng máy chủ', 'option' => 'đã chọn ở Cài đặt', 'auto' => 'tự nhận: WordPress một site'][$src] . ')', ['profile' => $profile, 'source' => $src]);
+        }
+
+        // [2026-12-24 Nguyễn Văn Thủy] G6b — SC-13: mã chi nhánh tgs_pos ghi lên vé (TGS_POS_React_Shell::branch_code) phải trùng mã chi nhánh của cầu nối
+        // (TGS_Acc_Source::shop_code): phiên thu ngân / vé quét BH10 khoá theo mã trên vé, cầu nối lọc / gửi theo mã của mình. Lệch → vàng (đóng góp)
+        $pos_branch = array_key_exists('pos_branch', $deps) ? $deps['pos_branch']
+            : (class_exists('TGS_POS_React_Shell') && method_exists('TGS_POS_React_Shell', 'branch_code') ? (string) TGS_POS_React_Shell::branch_code($blog) : null);
+        if ($pos_branch !== null) {
+            $pb = strtoupper(trim((string) $pos_branch));
+            $ab = strtoupper(trim((string) (array_key_exists('branch', $deps) ? $deps['branch'] : (class_exists('TGS_Acc_Source') ? TGS_Acc_Source::shop_code($blog) : ''))));
+            if ($pb === '' && $ab === '') {
+                // chưa nối chi nhánh ở cả hai bên: SC-7 báo
+            } elseif ($pb === $ab) {
+                self::add($c, 'SC-13', 'pass', "Mã chi nhánh trên vé máy bán (tgs_pos) trùng mã của cầu nối `{$ab}`", ['pos' => $pb, 'bridge' => $ab]);
+            } else {
+                self::add($c, 'SC-13', 'warn', 'Mã chi nhánh lệch: tgs_pos ghi lên vé `' . ($pb ?: '(trống)') . '`, cầu nối dùng `' . ($ab ?: '(trống)') . '` — phiên thu ngân và vé quét BH10 khoá theo mã trên vé, lệch thì kế toán từ chối (BRANCH_OUT_OF_SCOPE). Sửa tgs_pos_branch_code hoặc mã chi nhánh của cầu nối cho trùng', ['pos' => $pb, 'bridge' => $ab]);
+            }
         }
 
         // SC-1 cấu hình — theo mô hình (đặc tả 75 SC-1; 82 §4 B-5)

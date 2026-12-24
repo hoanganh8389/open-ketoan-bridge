@@ -12,8 +12,10 @@
  *   - Gửi đơn + hỏi ca: PHIÊN của thu ngân (TGS_Acc_Ketoan_Session: vé thu ngân của tgs_pos thu hẹp về pos:sell, gắn chi nhánh của shop,
  *     đổi ở /api/v1/auth/wp-sso, đệm theo blog + người dùng, đổi lại khi 401). Gửi đơn: thu ngân = người ghi đơn (tgs_pos_local_orders.
  *     user_id, hoặc order.cashierId `user:<id>`). Hỏi ca: người đang đổi nguồn (quản trị mạng).
- *   - Quét BH10: vé thu ngân KHÔNG mang phieu-ban:read → CHƯA có cách xác thực (anh Hoàng đang chốt). Tạm gọi bằng khoá website như cũ
- *     (sẽ 403 tới khi chốt; lượt quét báo `auth_pending`, con trỏ giữ nguyên). Bộ lọc `tgs_acc_bh10_client` cho gắn client khác khi chốt.
+ *   - Quét BH10 (chốt 24/12, phương án (1)): vé RIÊNG của tài khoản kỹ thuật theo shop do tgs_pos ký (TGS_POS_Sweep_Ticket — quyền đúng
+ *     ['phieu-ban:read'], gắn chi nhánh, 60 giây, một lần; quản trị mạng bật: wp tgs-pos sweep-account enable --shop=<blog>) → wp-sso →
+ *     Bearer. Cầu nối gắn client này vào bộ lọc `tgs_acc_bh10_client` (bh10_session_client); không bao giờ dùng khoá website cho quét.
+ *     Shop chưa bật tài khoản quét → bỏ qua (`no_sweep_account`), con trỏ giữ nguyên.
  * "Đã nối" (gắn đường gửi) = blog có URL + khoá kế toán VÀ có khoá chung ký vé (TGS_POS_SSO_SECRET / WP_SSO_SECRET của cầu nối) VÀ tgs_pos
  * có hàm ký vé thu ngân.
  *
@@ -39,7 +41,8 @@
  *    lỗi. Kết quả lưu option của blog `tgs_acc_bh10_sweep` + action `tgs_acc_bh10_sweep_done`.
  *
  * 3. Bộ lọc `tgs_pos_source_mode_shift_open` (bool $open, blog, cũ, mới) → shift_open(): ca WP đã mở → giữ true. Không thì hỏi kế toán
- *    GET /api/v1/m/pos/shifts/current?branch= (phiên pos:sell của người đang đổi nguồn, chờ 8 giây): data null → không có ca; có ca → true. Blog chưa nối kế toán →
+ *    GET /api/v1/m/pos/shifts/current?branch= (phiên pos:sell của người đang đổi nguồn; người đó không lấy được vé ở shop → thu ngân của
+ *    ca gần nhất ở shop; chờ 8 giây): data null → không có ca; có ca → true. Blog chưa nối kế toán →
  *    giữ nguyên $open. Kế toán không trả lời / lỗi / không đổi được phiên / thiếu mã chi nhánh / shop tạm dừng = "chưa biết": tgs_pos chỉ
  *    nhận bool → "chưa biết" = true (CHẶN đổi, chốt 24/12) — bộ lọc `tgs_acc_shift_open_unknown` hoặc hằng TGS_ACC_SHIFT_UNKNOWN_ALLOW=true
  *    cho đổi khi chưa biết (quản trị mạng tự chịu).
@@ -70,8 +73,12 @@ final class TGS_Acc_Pos_Local
     /** Loại phiếu quét: bán (BH10) + trả (BH11). */
     const SWEEP_KINDS = ['sale', 'sale_return'];
 
+    /** Chi nhánh trên vé của phiên quét đang gắn (bh10_session_client đặt). */
+    private static $sweep_branch = '';
+
     public static function init()
     {
+        add_filter('tgs_acc_bh10_client', [__CLASS__, 'bh10_session_client'], 10, 2);
         add_filter('tgs_pos_local_outbox_transport', [__CLASS__, 'transport_filter'], 10, 1);
         add_action('tgs_pos_local_reconcile_bh10_sweep', [__CLASS__, 'bh10_sweep'], 10, 2);
         add_filter('tgs_pos_source_mode_shift_open', [__CLASS__, 'shift_open'], 10, 4);
@@ -251,17 +258,29 @@ final class TGS_Acc_Pos_Local
             $sum['skipped_reason'] = self::paused($blog) ? 'paused' : 'not_connected';
             return self::sweep_save($blog, $sum, null);
         }
-        $branch = self::branch_of($blog);
+        $ctx = ['blog' => $blog, 'retried' => false];
+        $cl = self::sweep_client($blog, false);
+        if (is_wp_error($cl)) {
+            if (in_array($cl->get_error_code(), ['KETOAN_SWEEP_NO_TICKET', 'KETOAN_SWEEP_NO_POS'], true)) {
+                $sum['skipped_reason'] = 'no_sweep_account';
+                $sum['hint'] = 'Quản trị mạng chưa bật tài khoản quét BH10 cho shop: wp tgs-pos sweep-account enable --shop=' . $blog . ' (hoặc shop chưa có mã chi nhánh / khoá chung SSO)';
+            } else {
+                $sum['errors'][] = 'sweep-session ' . self::classify($cl)['error'];
+            }
+            return self::sweep_save($blog, $sum, null);
+        }
+        [$ctx['client'], $branch] = $cl;
         if ($branch === '') {
             $sum['skipped_reason'] = 'no_branch';
             return self::sweep_save($blog, $sum, null);
         }
+        $own = self::branch_of($blog);
+        if ($own !== '' && $own !== $branch) $sum['branch_mismatch'] = $own; // SC-13 báo; quét theo chi nhánh trên vé (phiên khoá theo đó)
         $state = self::sweep_state($blog);
         $window = class_exists('TGS_Acc_Ledger_Guard') ? TGS_Acc_Ledger_Guard::setting('window_days') : 3;
         [$from, $to] = self::sweep_range($date, $state['cursor'] ?? '', $window);
         $sum += ['from' => $from, 'to' => $to, 'branch' => $branch];
         $complete = true;
-        $client = self::sweep_client($blog);
         $keep = TGS_Acc_Api_Client::$request_timeout;
         TGS_Acc_Api_Client::$request_timeout = self::SWEEP_TIMEOUT;
         try {
@@ -269,7 +288,7 @@ final class TGS_Acc_Pos_Local
             // chi tiết từng phiếu qua /docs/:id; cả phiếu bán (sale, BH10) lẫn phiếu trả (sale_return, BH11).
             foreach (self::SWEEP_KINDS as $kind) {
                 foreach (['approved', 'cancelled'] as $status) {
-                    if (!self::sweep_list($client, $blog, $branch, $kind, $status, $from, $to, $sum)) {
+                    if (!self::sweep_list($ctx, $branch, $kind, $status, $from, $to, $sum)) {
                         $complete = false;
                         break 2;
                     }
@@ -278,44 +297,64 @@ final class TGS_Acc_Pos_Local
         } finally {
             TGS_Acc_Api_Client::$request_timeout = $keep;
         }
-        if (!empty($sum['auth_pending'])) {
-            $sum['hint'] = 'Kế toán từ chối quyền đọc BH10 (khoá website không có phieu-ban:read) — chờ chốt cách xác thực cho quét BH10';
-        }
         $sum['ok'] = $complete && $sum['failed'] === 0;
         return self::sweep_save($blog, $sum, $complete ? max($date, (string) ($state['cursor'] ?? '')) : null);
     }
 
     /**
-     * Client đọc BH10. Chưa chốt cách xác thực (vé thu ngân không mang phieu-ban:read) → khoá website như cũ (403 tới khi chốt). Bộ lọc
-     * `tgs_acc_bh10_client` (TGS_Acc_Api_Client, blog) cho gắn client khác.
+     * Bộ lọc `tgs_acc_bh10_client` của chính cầu nối: client phiên quét BH10 (vé tài khoản kỹ thuật của tgs_pos → wp-sso → Bearer).
+     * Đã có client khác gắn trước (vd bài kiểm) → giữ nguyên. @return TGS_Acc_Api_Client|WP_Error
      */
-    private static function sweep_client($blog)
+    public static function bh10_session_client($current, $blog_id = 0, $fresh = false)
     {
-        $c = apply_filters('tgs_acc_bh10_client', TGS_Acc_Api_Client::for_blog((int) $blog), (int) $blog);
-        return $c instanceof TGS_Acc_Api_Client ? $c : TGS_Acc_Api_Client::for_blog((int) $blog);
+        if ($current instanceof TGS_Acc_Api_Client) return $current;
+        $blog = (int) $blog_id ?: (int) get_current_blog_id();
+        $s = TGS_Acc_Ketoan_Session::sweep_token($blog, (bool) $fresh);
+        if (is_wp_error($s)) return $s;
+        self::$sweep_branch = (string) $s['branch'];
+        return TGS_Acc_Api_Client::session(TGS_Acc_Config::url_for($blog), $s['token']);
     }
 
-    private static function sweep_error(array &$sum, $label, WP_Error $e)
+    /** Client đọc BH10 + chi nhánh của phiên. KHÔNG lùi về khoá website. @return array{0:TGS_Acc_Api_Client, 1:string}|WP_Error */
+    private static function sweep_client($blog, $fresh)
     {
-        $d = $e->get_error_data();
-        if (is_array($d) && in_array((int) ($d['status'] ?? 0), [401, 403], true)) $sum['auth_pending'] = true;
-        $sum['errors'][] = $label . ' ' . self::classify($e)['error'];
+        self::$sweep_branch = '';
+        if ($fresh) TGS_Acc_Ketoan_Session::forget_sweep($blog);
+        $c = apply_filters('tgs_acc_bh10_client', null, (int) $blog);
+        if (is_wp_error($c)) return $c;
+        if (!$c instanceof TGS_Acc_Api_Client) return new WP_Error('KETOAN_SWEEP_NO_CLIENT', 'Không có client đọc BH10', ['status' => 0]);
+        return [$c, self::$sweep_branch !== '' ? self::$sweep_branch : self::branch_of($blog)];
+    }
+
+    /** GET bằng client quét; 401 → bỏ phiên, lấy phiên mới, thử lại MỘT lần trong lượt. */
+    private static function sweep_get(array &$ctx, $path, array $q = [])
+    {
+        $res = $ctx['client']->get($path, $q);
+        $d = is_wp_error($res) ? $res->get_error_data() : null;
+        if (is_array($d) && (int) ($d['status'] ?? 0) === 401 && !$ctx['retried']) {
+            $ctx['retried'] = true;
+            $cl = self::sweep_client($ctx['blog'], true);
+            if (is_wp_error($cl)) return $cl;
+            $ctx['client'] = $cl[0];
+            $res = $ctx['client']->get($path, $q);
+        }
+        return $res;
     }
 
     /** Một danh sách (loại × trạng thái), lật hết trang. @return bool đọc hết không lỗi */
-    private static function sweep_list(TGS_Acc_Api_Client $client, $blog, $branch, $kind, $status, $from, $to, array &$sum)
+    private static function sweep_list(array &$ctx, $branch, $kind, $status, $from, $to, array &$sum)
     {
         for ($page = 1; $page <= self::SWEEP_MAX_PAGES; $page++) {
             $q = ['docType' => $kind, 'status' => $status, 'branchCodes' => $branch, 'from' => $from, 'to' => $to, 'page' => $page, 'pageSize' => self::SWEEP_PAGE];
-            $res = $client->get(self::DOCS_PATH, $q);
+            $res = self::sweep_get($ctx, self::DOCS_PATH, $q);
             if (is_wp_error($res)) {
-                self::sweep_error($sum, $kind . '/' . $status, $res);
+                $sum['errors'][] = $kind . '/' . $status . ' ' . self::classify($res)['error'];
                 return false;
             }
             $rows = array_values(array_filter((array) $res['data'], 'is_array'));
             foreach ($rows as $doc) {
                 $sum['fetched']++;
-                if (!self::sweep_one($client, $blog, $branch, $kind, $doc, $sum)) return false;
+                if (!self::sweep_one($ctx, $branch, $kind, $doc, $sum)) return false;
             }
             $total = (int) ($res['meta']['total'] ?? 0);
             if (count($rows) < self::SWEEP_PAGE || ($total > 0 && $page * self::SWEEP_PAGE >= $total)) return true;
@@ -341,8 +380,9 @@ final class TGS_Acc_Pos_Local
     }
 
     /** @return bool false = lỗi đọc chi tiết (dừng lượt, con trỏ giữ nguyên) */
-    private static function sweep_one(TGS_Acc_Api_Client $client, $blog, $branch, $kind, array $row, array &$sum)
+    private static function sweep_one(array &$ctx, $branch, $kind, array $row, array &$sum)
     {
+        $blog = (int) $ctx['blog'];
         $id = (string) ($row['id'] ?? '');
         $status = (string) ($row['status'] ?? '');
         if (!preg_match('/^[0-9a-f-]{36}$/i', $id) || strtoupper((string) ($row['branchCode'] ?? $branch)) !== strtoupper($branch)) {
@@ -356,9 +396,9 @@ final class TGS_Acc_Pos_Local
         if ($status === 'approved') {
             if ($mirrored) { $sum['present']++; return true; }
             if (array_intersect(TGS_Acc_Ketoan_Events::subject_statuses($subject), ['held', 'ignored', 'refused'])) { $sum['held']++; return true; }
-            $doc = $client->get(self::DOCS_PATH . '/' . rawurlencode($id));
+            $doc = self::sweep_get($ctx, self::DOCS_PATH . '/' . rawurlencode($id));
             if (is_wp_error($doc)) {
-                self::sweep_error($sum, substr($id, 0, 36), $doc);
+                $sum['errors'][] = substr($id, 0, 36) . ' ' . self::classify($doc)['error'];
                 return false;
             }
             $doc = is_array($doc['data'] ?? null) ? $doc['data'] : [];
@@ -412,9 +452,19 @@ final class TGS_Acc_Pos_Local
     /* 3. Ca kế toán khi đổi nguồn                                         */
     /* ------------------------------------------------------------------ */
 
+    /** Thu ngân của ca gần nhất ở shop (bảng ca WP của tgs_pos); 0 nếu chưa có ca nào. */
+    public static function last_shift_cashier($blog)
+    {
+        global $wpdb;
+        $t = $wpdb->get_blog_prefix((int) $blog) . 'tgs_pos_shifts';
+        if ($wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $t)) !== $t) return 0;
+        return (int) $wpdb->get_var("SELECT user_id FROM {$t} WHERE user_id > 0 ORDER BY opened_at DESC LIMIT 1");
+    }
+
     /**
      * Ca kế toán của shop: true | false | null (chưa biết). Blog chưa nối kế toán → false. Hỏi bằng phiên của người đang đổi nguồn
-     * ($user, mặc định người dùng hiện tại); không có người dùng / người đó không lấy được vé ở shop → chưa biết.
+     * ($user, mặc định người dùng hiện tại); không có người dùng / người đó không lấy được vé ở shop → hỏi bằng thu ngân của ca gần nhất
+     * ở shop (chốt 24/12, Q3); không có ca nào / người đó cũng không lấy được vé → chưa biết.
      */
     public static function accounting_shift_open($blog_id, $user = null)
     {
@@ -422,10 +472,16 @@ final class TGS_Acc_Pos_Local
         if (!TGS_Acc_Config::ready_for($blog)) return false; // chưa nối kế toán: không có ca kế toán
         if (!self::connected($blog) || self::paused($blog)) return null; // nối mà không đổi được phiên / tạm dừng: chưa biết
         $user = $user === null ? (int) get_current_user_id() : (int) $user;
-        if ($user <= 0) return null;
-        $res = TGS_Acc_Ketoan_Session::call($blog, $user, self::PERMS_SELL, static function (TGS_Acc_Api_Client $c, $branch) {
-            return $c->with_headers(['X-Branch' => $branch])->quick_get(self::SHIFT_PATH, ['branch' => $branch]);
-        });
+        $ask = static function ($u) use ($blog) {
+            return TGS_Acc_Ketoan_Session::call($blog, $u, self::PERMS_SELL, static function (TGS_Acc_Api_Client $c, $branch) {
+                return $c->with_headers(['X-Branch' => $branch])->quick_get(self::SHIFT_PATH, ['branch' => $branch]);
+            }, false);
+        };
+        $res = $user > 0 ? $ask($user) : new WP_Error('KETOAN_SESSION_NO_USER', 'Không có người dùng hiện tại', ['status' => 0]);
+        if (is_wp_error($res) && in_array($res->get_error_code(), ['KETOAN_SESSION_NO_USER', 'KETOAN_SESSION_NO_TICKET', 'KETOAN_SESSION_NO_PERM'], true)) {
+            $last = self::last_shift_cashier($blog);
+            if ($last > 0 && $last !== $user) $res = $ask($last);
+        }
         if (is_wp_error($res)) {
             error_log(sprintf('[tgs_acc_pos_local] hỏi ca kế toán site %d: %s', $blog, self::classify($res)['error']));
             return null;

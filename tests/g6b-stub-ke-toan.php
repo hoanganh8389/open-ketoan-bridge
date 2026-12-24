@@ -12,7 +12,7 @@
  *   POST /api/v1/m/pos/orders     control.orders[<id đơn>] = ok | dup | pending | conflict | validation | bad400 | taken | taken_wp |
  *                                 period | posting | e500 | e503 | html | auth | slow; thiếu codeSource 'wp' → đánh lại số (như kế toán cũ)
  *   GET  /api/v1/m/phieu-ban/docs  control.docs = [TradeDoc…] lọc docType / status / branchCodes / from / to, lật trang; docs_mode = ok | e500
- *   GET  /api/v1/m/phieu-ban/docs/:id  chi tiết (control.detail_fail = [id…] → 500)
+ *   GET  /api/v1/m/phieu-ban/docs/:id  chi tiết; bản ghi khác chi nhánh phiên → 403 (control.detail_fail = [id…] → 500)
  *   GET  /api/v1/m/pos/shifts/current  control.shift = open | none | e500 | slow
  */
 // [2026-12-24 Nguyễn Văn Thủy] G6b — máy kế toán giả cho bài kiểm cầu nối shop nguồn local (đóng góp)
@@ -135,7 +135,11 @@ if ($method === 'GET' && $path === '/api/v1/m/phieu-ban/docs') {
 if ($method === 'GET' && preg_match('#^/api/v1/m/phieu-ban/docs/([0-9a-f-]{36})$#i', $path, $m)) {
     if (in_array($m[1], (array) ($ctl['detail_fail'] ?? []), true)) $err(500, 'INTERNAL', 'Lỗi máy chủ');
     foreach ((array) ($ctl['docs'] ?? []) as $d) {
-        if ($d['id'] === $m[1]) $out(200, ['ok' => true, 'data' => $d]);
+        if ($d['id'] === $m[1]) {
+            // phiên gắn chi nhánh: chi nhánh của bản ghi phải là chi nhánh của phiên (như kế toán thật, nguồn 'ban-ghi')
+            if (strtoupper((string) ($d['branchCode'] ?? '')) !== strtoupper((string) $sess['branch'])) $err(403, 'BRANCH_OUT_OF_SCOPE', 'Ngoài phạm vi chi nhánh');
+            $out(200, ['ok' => true, 'data' => $d]);
+        }
     }
     $err(404, 'NOT_FOUND', 'Không có phiếu');
 }

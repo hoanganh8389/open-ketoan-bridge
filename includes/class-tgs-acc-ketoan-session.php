@@ -17,6 +17,11 @@
  * lần). Kế toán giới hạn 30 lần đổi / 15 phút / IP → đổi vé lỗi thì nghỉ đổi vé của khoá đệm đó (60 giây → 15 phút, gấp đôi).
  * Không ghi vé / phiên ra nhật ký.
  *
+ * VÉ QUÉT BH10 (chốt anh Hoàng 24/12, phương án (1)): vé thu ngân không mang phieu-ban:read. Quét BH10 dùng vé RIÊNG của tài khoản kỹ thuật
+ * theo shop do tgs_pos ký (TGS_POS_Sweep_Ticket::ticket — quyền đúng ['phieu-ban:read'], gắn chi nhánh, 60 giây, một lần; quản trị mạng bật
+ * theo shop: wp tgs-pos sweep-account enable --shop=<blog>). Cầu nối kiểm vé chỉ mang đúng quyền đó rồi mới đổi (sweep_token / call_sweep),
+ * đệm theo blog, đổi lại khi 401. Không dùng khoá website cho quét.
+ *
  * @package tgs_accounting_bridge
  */
 // [2026-12-24 Nguyễn Văn Thủy] G6b — phiên kế toán từ vé thu ngân của tgs_pos (đổi qua wp-sso), đệm theo blog + người dùng (đóng góp)
@@ -38,6 +43,8 @@ final class TGS_Acc_Ketoan_Session
     /** Cảnh báo quản trị mạng: không lấy được vé thu ngân (site option, giữ 50 dòng mới nhất, một dòng / blog + người dùng). */
     const WARN_OPTION = 'tgs_acc_session_warn';
     const WARN_KEEP = 50;
+    /** Quyền duy nhất được phép trên vé quét BH10. */
+    const SWEEP_PERMS = ['phieu-ban:read'];
 
     /** Lần đổi vé thật (để test đếm). */
     public static $exchanges = 0;
@@ -73,15 +80,10 @@ final class TGS_Acc_Ketoan_Session
         return $perms;
     }
 
-    private static function cache_key($blog, $user, array $want)
-    {
-        return self::CACHE_PREFIX . substr(md5(TGS_Acc_Config::url_for((int) $blog) . '|' . (int) $blog . '|' . (int) $user . '|' . implode(',', $want)), 0, 20);
-    }
-
     /**
      * Vé thu ngân của tgs_pos cho người dùng ở blog, quyền thu hẹp về $want. @return array{ticket:string, branch:string}|WP_Error
      */
-    public static function mint($blog, $user, array $want)
+    public static function mint($blog, $user, array $want, $warn = true)
     {
         $blog = (int) $blog;
         $user = (int) $user;
@@ -107,18 +109,18 @@ final class TGS_Acc_Ketoan_Session
             }
         });
         if (is_wp_error($r)) {
-            self::warn($blog, $user, $r->get_error_code());
+            if ($warn) self::warn($blog, $user, $r->get_error_code());
             return $r;
         }
         $c = self::claims($r);
         $perms = array_values(array_map('strval', (array) ($c['perms'] ?? [])));
         if (!array_intersect($perms, $want)) {
-            self::warn($blog, $user, 'KETOAN_SESSION_NO_PERM');
+            if ($warn) self::warn($blog, $user, 'KETOAN_SESSION_NO_PERM');
             return new WP_Error('KETOAN_SESSION_NO_PERM', 'Vé thu ngân không có quyền ' . implode(',', $want) . ' (gốc API máy bán chưa phải module /m?)', ['status' => 0]);
         }
         $branch = strtoupper(trim((string) ($c['branch_code'] ?? '')));
         if ($branch === '') {
-            self::warn($blog, $user, 'KETOAN_SESSION_NO_BRANCH');
+            if ($warn) self::warn($blog, $user, 'KETOAN_SESSION_NO_BRANCH');
             return new WP_Error('KETOAN_SESSION_NO_BRANCH', 'Shop chưa có mã chi nhánh kế toán', ['status' => 0]);
         }
         self::clear_warn($blog, $user);
@@ -136,15 +138,37 @@ final class TGS_Acc_Ketoan_Session
     }
 
     /**
-     * Phiên của người dùng ở shop (đệm). @return array{token:string, branch:string}|WP_Error
+     * Vé quét BH10 của shop (tgs_pos ký). @return array{ticket:string, branch:string}|WP_Error
+     * Vé phải mang ĐÚNG ['phieu-ban:read'] + chi nhánh; khác đi thì không gửi.
      */
-    public static function token($blog, $user, array $want, $fresh = false)
+    public static function mint_sweep($blog)
     {
         $blog = (int) $blog;
-        $user = (int) $user;
-        $want = self::want($want);
+        if (!class_exists('TGS_POS_Sweep_Ticket') || !method_exists('TGS_POS_Sweep_Ticket', 'ticket')) {
+            return new WP_Error('KETOAN_SWEEP_NO_POS', 'tgs_pos chưa có vé quét BH10 (TGS_POS_Sweep_Ticket)', ['status' => 0]);
+        }
+        $t = TGS_POS_Sweep_Ticket::ticket($blog);
+        if (!is_string($t) || $t === '') {
+            return new WP_Error('KETOAN_SWEEP_NO_TICKET', 'Shop chưa có vé quét BH10: quản trị mạng chưa bật tài khoản quét (wp tgs-pos sweep-account enable --shop=' . $blog . '), hoặc shop chưa có mã chi nhánh / khoá chung SSO', ['status' => 0]);
+        }
+        $c = self::claims($t);
+        $perms = array_values(array_map('strval', (array) ($c['perms'] ?? [])));
+        if ($perms !== self::SWEEP_PERMS) {
+            return new WP_Error('KETOAN_SWEEP_BAD_TICKET', 'Vé quét BH10 mang quyền khác phieu-ban:read — không gửi', ['status' => 0]);
+        }
+        $branch = strtoupper(trim((string) ($c['branch_code'] ?? '')));
+        if ($branch === '') return new WP_Error('KETOAN_SWEEP_BAD_TICKET', 'Vé quét BH10 không gắn chi nhánh — không gửi', ['status' => 0]);
+        return ['ticket' => $t, 'branch' => $branch];
+    }
+
+    /**
+     * Phiên đệm theo khoá $who; $mint() → {ticket, branch}|WP_Error. @return array{token:string, branch:string}|WP_Error
+     */
+    private static function session($blog, $who, callable $mint, $fresh)
+    {
+        $blog = (int) $blog;
         if (TGS_Acc_Config::url_for($blog) === '') return new WP_Error('KETOAN_NOT_CONFIGURED', 'Blog chưa có URL kế toán', ['status' => 0]);
-        $key = self::cache_key($blog, $user, $want);
+        $key = self::CACHE_PREFIX . substr(md5(TGS_Acc_Config::url_for($blog) . '|' . $blog . '|' . $who), 0, 20);
         $c = get_site_transient($key);
         $c = is_array($c) ? $c : [];
         $now = time();
@@ -152,7 +176,7 @@ final class TGS_Acc_Ketoan_Session
         if ((int) ($c['fail_until'] ?? 0) > $now) {
             return new WP_Error('KETOAN_SESSION_BACKOFF', 'Đổi vé lấy phiên vừa lỗi — nghỉ tới ' . gmdate('H:i:s', (int) $c['fail_until']) . ' UTC', ['status' => 0, 'reason' => (string) ($c['fail_code'] ?? '')]);
         }
-        $m = self::mint($blog, $user, $want);
+        $m = $mint();
         if (is_wp_error($m)) return $m;
         self::$exchanges++;
         $res = TGS_Acc_Api_Client::raw(TGS_Acc_Config::url_for($blog), '')->post_public(self::SSO_PATH, ['ticket' => $m['ticket']]);
@@ -161,7 +185,7 @@ final class TGS_Acc_Ketoan_Session
             $wait = min(self::FAIL_MAX, self::FAIL_MIN * (2 ** min(4, $fails - 1)));
             $d = $res->get_error_data();
             set_site_transient($key, ['fails' => $fails, 'fail_until' => $now + $wait, 'fail_code' => (string) $res->get_error_code() . (is_array($d) && !empty($d['status']) ? ' HTTP ' . (int) $d['status'] : '')], $wait + 60);
-            error_log(sprintf('[tgs_acc_session] site %d người dùng %d: đổi vé lỗi %s — nghỉ %d giây', $blog, $user, preg_replace('/[^A-Za-z0-9_.:-]/', '', (string) $res->get_error_code()), $wait));
+            error_log(sprintf('[tgs_acc_session] site %d (%s): đổi vé lỗi %s — nghỉ %d giây', $blog, preg_replace('/[^a-z0-9|:,-]/', '', strtolower((string) $who)), preg_replace('/[^A-Za-z0-9_.:-]/', '', (string) $res->get_error_code()), $wait));
             return $res;
         }
         $token = (string) ($res['token'] ?? '');
@@ -174,21 +198,58 @@ final class TGS_Acc_Ketoan_Session
         return ['token' => $token, 'branch' => $m['branch']];
     }
 
+    private static function forget_key($blog, $who)
+    {
+        delete_site_transient(self::CACHE_PREFIX . substr(md5(TGS_Acc_Config::url_for((int) $blog) . '|' . (int) $blog . '|' . $who), 0, 20));
+    }
+
+    private static function who($user, array $want)
+    {
+        return 'u' . (int) $user . '|' . implode(',', self::want($want));
+    }
+
+    /**
+     * Phiên của người dùng ở shop (đệm). @return array{token:string, branch:string}|WP_Error
+     */
+    public static function token($blog, $user, array $want, $fresh = false, $warn = true)
+    {
+        return self::session($blog, self::who($user, $want), static function () use ($blog, $user, $want, $warn) {
+            return self::mint($blog, $user, $want, $warn);
+        }, $fresh);
+    }
+
     /** Bỏ phiên đệm (sau 401). */
     public static function forget($blog, $user, array $want)
     {
-        delete_site_transient(self::cache_key((int) $blog, (int) $user, self::want($want)));
+        self::forget_key($blog, self::who($user, $want));
+    }
+
+    /** Phiên quét BH10 của shop (vé tài khoản kỹ thuật, đệm theo blog). @return array{token:string, branch:string}|WP_Error */
+    public static function sweep_token($blog, $fresh = false)
+    {
+        // Quản trị mạng tắt tài khoản quét → bỏ luôn phiên đệm (không chờ hết hạn).
+        if (class_exists('TGS_POS_Sweep_Ticket') && method_exists('TGS_POS_Sweep_Ticket', 'is_enabled') && !TGS_POS_Sweep_Ticket::is_enabled((int) $blog)) {
+            self::forget_sweep($blog);
+            return self::mint_sweep($blog);
+        }
+        return self::session($blog, 'sweep', static function () use ($blog) { return self::mint_sweep($blog); }, $fresh);
+    }
+
+    public static function forget_sweep($blog)
+    {
+        self::forget_key($blog, 'sweep');
     }
 
     /**
      * Gọi một lệnh bằng phiên: $fn(TGS_Acc_Api_Client $client, string $branch) → kết quả của client. 401 → đổi phiên mới, thử lại một lần.
+     * $warn = false: không ghi cảnh báo quản trị mạng khi không lấy được vé (vd hỏi ca bằng người đang đổi nguồn).
      * @return mixed|WP_Error
      */
-    public static function call($blog, $user, array $want, callable $fn)
+    public static function call($blog, $user, array $want, callable $fn, $warn = true)
     {
         $res = null;
         for ($try = 0; $try < 2; $try++) {
-            $s = self::token($blog, $user, $want, $try > 0);
+            $s = self::token($blog, $user, $want, $try > 0, $warn);
             if (is_wp_error($s)) return $s;
             $res = $fn(TGS_Acc_Api_Client::session(TGS_Acc_Config::url_for((int) $blog), $s['token']), $s['branch']);
             $d = is_wp_error($res) ? $res->get_error_data() : null;
