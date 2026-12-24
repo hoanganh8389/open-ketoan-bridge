@@ -10,6 +10,7 @@
  *   wp tgs-acc resume    --shop=<id> [--now]            bỏ tạm dừng; --now: gửi bù hàng chờ ngay (không chờ cron)
  *   wp tgs-acc selfcheck --shop=<id> | --all            tự kiểm cặp blog → tenant qua API (SC-1…SC-11, luật I-8)
  *                       [--confirm-tenant] [--samples=5] [--format=table|json]   thoát 0 = xanh / vàng, 1 = có đỏ
+ *   wp tgs-acc bh10-sweep --shop=<id> [--date=YYYY-MM-DD]  quét phiếu BH10 / BH11 kế toán lập về sổ shop (G6b, như quét hằng đêm)
  *   wp tgs-acc map       --shop=<id> [--auto] [--set=<kind>:<mã bridge>=<mã tenant>]…   bảng ánh xạ mã (S001-MD3)
  *
  * Lớp chỉ đọc sổ POS (qua TGS_Acc_Pusher / TGS_Acc_Source). Không ghi sổ POS (ADR-OKT-1 I-0).
@@ -677,6 +678,58 @@ class TGS_Acc_Cli
             WP_CLI::error($r->get_error_message());
         }
         WP_CLI::success("Dòng {$r['id']}: {$r['status']}");
+    }
+
+    // [2026-12-24 Nguyễn Văn Thủy] G6b — quét BH10 / BH11 kế toán lập về sổ shop bằng tay (cùng đường quét hằng đêm) (đóng góp)
+    /**
+     * Quét phiếu bán (BH10) / phiếu trả (BH11) kế toán đã ghi sổ cho chi nhánh của shop về bản sao local_ledger — cùng đường quét hằng đêm
+     * (TGS_Acc_Pos_Local::bh10_sweep: cần phieu-ban:read, hộp nhận, luật G2). Gửi lại bao nhiêu lần cũng không ghi trùng.
+     * Chưa chốt cách xác thực quét BH10 → kế toán trả 403, lệnh báo "chờ chốt xác thực" và thoát mã 1 (con trỏ không tiến).
+     *
+     * ## OPTIONS
+     * --shop=<id>
+     * : Shop.
+     * [--date=<YYYY-MM-DD>]
+     * : Ngày đối soát (mặc định hôm nay theo giờ site). Quét từ con trỏ lần trước lùi số ngày cửa sổ G2 tới ngày này.
+     * [--format=<format>]
+     * : table (mặc định) | json
+     *
+     * ## EXAMPLES
+     *
+     *     wp tgs-acc bh10-sweep --shop=12 --date=2026-12-23
+     *
+     * @subcommand bh10-sweep
+     */
+    public function bh10_sweep($args, $assoc)
+    {
+        $blog = self::blog_arg($assoc);
+        $date = (string) ($assoc['date'] ?? '');
+        if ($date !== '' && !preg_match('/^\d{4}-\d{2}-\d{2}$/', $date)) {
+            WP_CLI::error('--date phải dạng YYYY-MM-DD');
+        }
+        if (!class_exists('TGS_Acc_Pos_Local')) {
+            WP_CLI::error('Thiếu lớp quét BH10 (TGS_Acc_Pos_Local)');
+        }
+        $s = TGS_Acc_Site::in_blog($blog, static function () use ($blog, $date) {
+            return TGS_Acc_Pos_Local::bh10_sweep($blog, $date);
+        });
+        if (is_wp_error($s)) {
+            WP_CLI::error($s->get_error_message());
+        }
+        if (($assoc['format'] ?? 'table') === 'json') {
+            WP_CLI::line((string) wp_json_encode($s, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
+        } else {
+            $keys = ['date', 'from', 'to', 'branch', 'fetched', 'present', 'applied', 'returns', 'cancelled', 'held', 'refused', 'skipped', 'failed'];
+            WP_CLI\Utils\format_items('table', [array_intersect_key($s + array_fill_keys($keys, ''), array_flip($keys))], $keys);
+            foreach ((array) ($s['errors'] ?? []) as $e) WP_CLI::warning((string) $e);
+        }
+        if (!empty($s['hint'])) {
+            WP_CLI::warning((string) $s['hint']);
+        }
+        if (isset($s['skipped_reason'])) {
+            WP_CLI::warning('Bỏ qua: ' . $s['skipped_reason']);
+        }
+        $s['ok'] ? WP_CLI::success('Quét xong; con trỏ = ' . ((TGS_Acc_Pos_Local::sweep_state($blog)['cursor'] ?? '') ?: '(chưa có)')) : WP_CLI::halt(1);
     }
 
     private static function blog_arg($assoc)
