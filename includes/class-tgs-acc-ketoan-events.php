@@ -90,21 +90,41 @@ final class TGS_Acc_Ketoan_Events
             return new WP_Error('tgs_ketoan_bad_body', 'Thân không phải sự kiện', ['status' => 422]);
         }
         $id = substr($evt['id'], 0, 64);
-        self::ensure_inbox();
-        $done = self::inbox_get($id);
-        // 'queued' (phiếu trả trước 15/11 chưa có bộ ánh xạ) không tính là xong: phát lại thì ghi bản sao.
-        if ($done && in_array($done->status, ['applied', 'skipped', 'held', 'refused', 'receipted', 'ignored'], true)) {
-            return rest_ensure_response(['eventId' => $id, 'status' => $done->status, 'replayed' => true]);
-        }
-        $result = self::process($evt);
-        $status = is_wp_error($result) ? 'failed' : (string) $result['status'];
-        self::inbox_put($id, $evt, $status, is_wp_error($result) ? $result->get_error_message() : ($result['reason'] ?? null), is_wp_error($result) ? null : ($result['blog_id'] ?? null));
+        $result = self::receive($evt);
         if (is_wp_error($result)) {
             $data = $result->get_error_data();
             $code = is_array($data) && isset($data['status']) ? (int) $data['status'] : 500;
             return new WP_Error($result->get_error_code(), $result->get_error_message(), ['status' => $code >= 500 ? $code : 500, 'cause' => $code]);
         }
         return rest_ensure_response(['eventId' => $id] + $result);
+    }
+
+    // [2026-12-24 Nguyễn Văn Thủy] G6b — tách phần "hộp nhận + xử lý" khỏi REST để quét BH10 hằng đêm (TGS_Acc_Pos_Local) dùng đúng đường này (đóng góp)
+    /**
+     * Nhận một sự kiện qua hộp nhận: cùng id đã xong → trả kết quả cũ (replayed); chưa → process() rồi ghi hộp nhận.
+     * Dùng cho cửa webhook (handle) và cho quét BH10 (sự kiện dựng từ danh sách phiếu kế toán). @return array|WP_Error
+     */
+    public static function receive(array $evt)
+    {
+        $id = substr((string) $evt['id'], 0, 64);
+        self::ensure_inbox();
+        $done = self::inbox_get($id);
+        // 'queued' (phiếu trả trước 15/11 chưa có bộ ánh xạ) không tính là xong: phát lại thì ghi bản sao.
+        if ($done && in_array($done->status, ['applied', 'skipped', 'held', 'refused', 'receipted', 'ignored'], true)) {
+            return ['status' => $done->status, 'replayed' => true];
+        }
+        $result = self::process($evt);
+        $status = is_wp_error($result) ? 'failed' : (string) $result['status'];
+        self::inbox_put($id, $evt, $status, is_wp_error($result) ? $result->get_error_message() : ($result['reason'] ?? null), is_wp_error($result) ? null : ($result['blog_id'] ?? null));
+        return $result;
+    }
+
+    /** G6b: trạng thái hộp nhận của các sự kiện cùng chủ thể (vd phieu-ban.doc:<id>) — để quét BH10 không dựng lại phiếu đang chờ xem / đã bỏ. */
+    public static function subject_statuses($subject)
+    {
+        global $wpdb;
+        self::ensure_inbox();
+        return array_values(array_unique(array_map('strval', (array) $wpdb->get_col($wpdb->prepare('SELECT status FROM ' . self::inbox_table() . ' WHERE subject = %s', substr((string) $subject, 0, 160))))));
     }
 
     /** @return array{status: string, blog_id?: int, ledgerIds?: array, reason?: string}|WP_Error */

@@ -45,6 +45,8 @@
  *                                           {base_prefix}tgs_acc_md_* có phiên bản (chỉ lưu, POS chưa đọc); wp tgs-acc masterdata
  *   includes/class-tgs-acc-catalog-sync.php DANH MỤC HÀNG: kéo mặt hàng / ĐVT / bảng giá / giá từ kế toán vào các bảng global
  *                                           (bật catalog_from_erp: cron 5 phút + khoá sửa bên này); nạp ban đầu: tools/danh-muc-hang.php
+ *   includes/class-tgs-acc-pos-local.php    G6b — shop nguồn `local` của tgs_pos: gắn đường gửi hộp thư đi (POST /m/pos/orders, offlineCreatedAt,
+ *                                           số WP), quét BH10 hằng đêm vào local_ledger qua hộp nhận + luật G2, báo ca kế toán khi đổi nguồn
  *   includes/class-tgs-acc-events.php       SỰ KIỆN: hứng mọi lần ghi phiếu → JSONL theo ngày (uploads/tgs-acc-events) → gửi ERP tức thời,
  *                                           lỗi thì cron gửi lại; plugin tự bắn: do_action('tgs_acc/event', 'ledger', $id)
  *   admin/page-cong-ke-toan.php             khung trang; assets/*.js|css giao diện
@@ -95,6 +97,7 @@ require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-ledger-mirror.php'; /
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-trade-mapper.php'; // phiếu bán kế toán lập (TradeDoc) → bản sao
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-einvoice-bh10.php'; // [2026-12-17 Võ Hoàng] NT-BH-130 P3 — phát hành hoá đơn phiếu bán BH10 từ bản sao
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-ketoan-events.php'; // cửa nhận sự kiện kế toán /wp-json/tgs-acc/v1/ketoan-events
+require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-pos-local.php'; // [2026-12-24 Nguyễn Văn Thủy] G6b — shop nguồn local của tgs_pos: đường gửi hộp thư đi, quét BH10 hằng đêm, ca kế toán khi đổi nguồn
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-branch-sync.php'; // chi nhánh bên kế toán tự có khi gắn site (phân cấp / site mới)
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-supplier-sync.php'; // NCC lấy từ phần mềm kế toán (đồng bộ vào wp_global_supplier) // menu "Kế toán": nhúng phần mềm kế toán trong trang quản trị
 
