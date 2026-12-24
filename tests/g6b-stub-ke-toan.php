@@ -1,16 +1,22 @@
 <?php
 /**
  * Máy kế toán GIẢ cho bài kiểm G6b (router của php -S) — KHÔNG phải mã chạy thật.
- *   G6B_STUB_DIR=<thư mục tạm> php -S 127.0.0.1:<cổng> tests/g6b-stub-ke-toan.php
- * Đọc <dir>/control.json (bài kiểm ghi), ghi mỗi lượt gọi vào <dir>/calls.jsonl (đường, header khoá chống trùng / chi nhánh, id đơn,
- * số WP, offlineCreatedAt — không thân đầy đủ).
- *   POST /api/v1/m/pos/orders   control.orders[<id đơn>] = ok | dup | conflict | validation | taken | e500 | e503 | html | auth | slow
- *   GET  /api/v1/m/phieu-ban/docs  control.docs = [TradeDoc…] (lọc branchCodes, from/to theo docDate, phân trang page/pageSize);
- *                                  control.docs_mode = ok | e500
+ *   G6B_STUB_DIR=<thư mục tạm> G6B_SSO_SECRET=<khoá chung thử> php -S 127.0.0.1:<cổng> tests/g6b-stub-ke-toan.php
+ * Đọc <dir>/control.json (bài kiểm ghi), ghi mỗi lượt gọi vào <dir>/calls.jsonl (đường, kiểu xác thực, khoá chống trùng, chi nhánh,
+ * id đơn, số WP, codeSource, offlineCreatedAt, quyền / chi nhánh trên vé — không ghi vé, không ghi phiên, không thân đầy đủ).
+ *   POST /api/v1/auth/wp-sso      kiểm chữ ký HMAC + hạn + vé dùng một lần → { token } (giả JWT, hạn control.token_ttl giây);
+ *                                 control.sso = ok | e401 | e500
+ *   Lệnh module (pos / phieu-ban)  CHỈ nhận Authorization: Bearer <phiên> (khoá API website → 403 như kế toán thật: khoá thiếu pos:sell);
+ *                                 phiên hết hạn / bị thu (control.revoke) → 401; thiếu quyền → 403; chi nhánh khác phiên → 403
+ *   POST /api/v1/m/pos/orders     control.orders[<id đơn>] = ok | dup | pending | conflict | validation | bad400 | taken | taken_wp |
+ *                                 period | posting | e500 | e503 | html | auth | slow; thiếu codeSource 'wp' → đánh lại số (như kế toán cũ)
+ *   GET  /api/v1/m/phieu-ban/docs  control.docs = [TradeDoc…] lọc docType / status / branchCodes / from / to, lật trang; docs_mode = ok | e500
+ *   GET  /api/v1/m/phieu-ban/docs/:id  chi tiết (control.detail_fail = [id…] → 500)
  *   GET  /api/v1/m/pos/shifts/current  control.shift = open | none | e500 | slow
  */
 // [2026-12-24 Nguyễn Văn Thủy] G6b — máy kế toán giả cho bài kiểm cầu nối shop nguồn local (đóng góp)
 $dir = getenv('G6B_STUB_DIR') ?: sys_get_temp_dir();
+$secret = (string) getenv('G6B_SSO_SECRET');
 $ctl = json_decode((string) @file_get_contents($dir . '/control.json'), true) ?: [];
 $path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
 $method = $_SERVER['REQUEST_METHOD'];
@@ -18,28 +24,91 @@ $body = json_decode((string) file_get_contents('php://input'), true);
 $h = static function ($n) { $k = 'HTTP_' . strtoupper(str_replace('-', '_', $n)); return $_SERVER[$k] ?? ''; };
 $out = static function ($status, $json) { http_response_code($status); header('Content-Type: application/json'); echo json_encode($json, JSON_UNESCAPED_UNICODE); exit; };
 $err = static function ($status, $code, $msg, $details = []) use ($out) { $out($status, ['ok' => false, 'error' => ['code' => $code, 'message' => $msg] + ($details ? ['details' => $details] : [])]); };
-$log = ['t' => microtime(true), 'm' => $method, 'path' => $path, 'q' => $_GET, 'key' => $h('X-Api-Key') !== '' ? 'set' : '', 'idem' => $h('Idempotency-Key'), 'branch' => $h('X-Branch')];
-if (is_array($body)) $log += ['id' => $body['id'] ?? null, 'reservedCode' => $body['reservedCode'] ?? null, 'offlineCreatedAt' => $body['offlineCreatedAt'] ?? null, 'branchCode' => $body['branchCode'] ?? null, 'shiftId' => $body['shiftId'] ?? null];
-file_put_contents($dir . '/calls.jsonl', json_encode($log, JSON_UNESCAPED_UNICODE) . "\n", FILE_APPEND);
+$b64d = static function ($s) { return (string) base64_decode(strtr($s, '-_', '+/')); };
+$b64e = static function ($s) { return rtrim(strtr(base64_encode($s), '+/', '-_'), '='); };
+$state = static function ($name, $val = null) use ($dir) {
+    $f = $dir . '/' . $name . '.json';
+    if ($val === null) return json_decode((string) @file_get_contents($f), true) ?: [];
+    file_put_contents($f, json_encode($val));
+    return $val;
+};
+$auth = $h('Authorization');
+$log = ['t' => microtime(true), 'm' => $method, 'path' => $path, 'q' => $_GET, 'auth' => strpos($auth, 'Bearer ') === 0 ? 'bearer' : ($h('X-Api-Key') !== '' ? 'key' : ''),
+    'idem' => $h('Idempotency-Key'), 'branch' => $h('X-Branch')];
+if (is_array($body) && $path !== '/api/v1/auth/wp-sso') $log += ['id' => $body['id'] ?? null, 'reservedCode' => $body['reservedCode'] ?? null, 'codeSource' => $body['codeSource'] ?? null,
+    'offlineCreatedAt' => $body['offlineCreatedAt'] ?? null, 'branchCode' => $body['branchCode'] ?? null, 'shiftId' => $body['shiftId'] ?? null, 'keys' => array_keys($body)];
 
-if ($h('X-Api-Key') === '') $err(401, 'UNAUTHORIZED', 'Thiếu khoá');
+/* ---------------- đổi vé ---------------- */
+if ($method === 'POST' && $path === '/api/v1/auth/wp-sso') {
+    $mode = $ctl['sso'] ?? 'ok';
+    [$tb, $ts] = array_pad(explode('.', (string) ($body['ticket'] ?? '')), 2, '');
+    $claims = json_decode($b64d($tb), true) ?: [];
+    $log += ['sso' => ['perms' => $claims['perms'] ?? null, 'branch_code' => $claims['branch_code'] ?? null, 'sub' => $claims['sub'] ?? null, 'aud' => $claims['aud'] ?? null,
+        'tenant' => $claims['tenant'] ?? null, 'ttl' => isset($claims['exp'], $claims['iat']) ? $claims['exp'] - $claims['iat'] : null, 'refreshTransport' => isset($body['refreshTransport']),
+        'key' => $h('X-Api-Key') !== '']];
+    file_put_contents($dir . '/calls.jsonl', json_encode($log, JSON_UNESCAPED_UNICODE) . "\n", FILE_APPEND);
+    if ($mode === 'e500') $err(500, 'INTERNAL', 'Lỗi máy chủ');
+    if ($mode === 'e401' || $secret === '' || !hash_equals($b64e(hash_hmac('sha256', $tb, $secret, true)), $ts)) $err(401, 'UNAUTHORIZED', 'Vé đăng nhập không hợp lệ');
+    $now = time();
+    if (!isset($claims['exp']) || $claims['exp'] <= $now || $claims['exp'] - $claims['iat'] > 300) $err(401, 'UNAUTHORIZED', 'Vé hết hạn');
+    $used = $state('used');
+    $hash = hash('sha256', $tb);
+    if (isset($used[$hash])) $err(401, 'UNAUTHORIZED', 'Vé đăng nhập đã được dùng');
+    $used[$hash] = 1;
+    $state('used', $used);
+    $n = count($used);
+    $exp = $now + (int) ($ctl['token_ttl'] ?? 900);
+    $token = $b64e('{"alg":"HS256"}') . '.' . $b64e(json_encode(['sub' => 'u' . $n, 'exp' => $exp])) . '.sig' . $n;
+    $tokens = $state('tokens');
+    $tokens[$token] = ['perms' => $claims['perms'] ?? [], 'branch' => $claims['branch_code'] ?? '', 'exp' => $exp, 'n' => $n];
+    $state('tokens', $tokens);
+    $out(200, ['ok' => true, 'data' => ['token' => $token, 'user' => ['id' => 'u' . $n, 'email' => $claims['email'] ?? '', 'permissions' => $claims['perms'] ?? []]]]);
+}
+
+/* ---------------- xác thực lệnh module ---------------- */
+$need = null;
+if (strpos($path, '/api/v1/m/pos/') === 0) $need = 'pos:sell';
+if (strpos($path, '/api/v1/m/phieu-ban/') === 0) $need = 'phieu-ban:read';
+if ($need) {
+    if (strpos($auth, 'Bearer ') !== 0) {
+        file_put_contents($dir . '/calls.jsonl', json_encode($log, JSON_UNESCAPED_UNICODE) . "\n", FILE_APPEND);
+        $err($h('X-Api-Key') !== '' ? 403 : 401, $h('X-Api-Key') !== '' ? 'FORBIDDEN' : 'UNAUTHORIZED', 'Cần quyền ' . $need);
+    }
+    $tok = substr($auth, 7);
+    $sess = $state('tokens')[$tok] ?? null;
+    $log['session'] = $sess ? $sess['n'] : null;
+    file_put_contents($dir . '/calls.jsonl', json_encode($log, JSON_UNESCAPED_UNICODE) . "\n", FILE_APPEND);
+    if (!$sess || $sess['exp'] <= time() || in_array($sess['n'], (array) ($ctl['revoke'] ?? []), true)) $err(401, 'UNAUTHORIZED', 'Phiên hết hạn');
+    if (!in_array($need, (array) $sess['perms'], true)) $err(403, 'FORBIDDEN', 'Thiếu quyền ' . $need);
+    $br = (string) ($_GET['branch'] ?? ($_GET['branchCodes'] ?? (is_array($body) ? ($body['branchCode'] ?? '') : '')));
+    if ($br !== '' && strtoupper($br) !== strtoupper((string) $sess['branch'])) $err(403, 'BRANCH_OUT_OF_SCOPE', 'Ngoài phạm vi chi nhánh');
+} else {
+    file_put_contents($dir . '/calls.jsonl', json_encode($log, JSON_UNESCAPED_UNICODE) . "\n", FILE_APPEND);
+}
 
 if ($method === 'POST' && $path === '/api/v1/m/pos/orders') {
     $id = (string) ($body['id'] ?? '');
     $mode = $ctl['orders'][$id] ?? 'ok';
-    $order = ['id' => $id, 'code' => (string) ($ctl['codes'][$id] ?? ($body['reservedCode'] ?? 'BH0000000001')), 'total' => 238000, 'customer' => ['name' => 'Khách lẻ']];
-    if (!empty($body['offlineCreatedAt'])) $order['offlineReview'] = ['reasons' => []];
+    $wp = ($body['codeSource'] ?? '') === 'wp';
+    $code = (string) ($ctl['codes'][$id] ?? ($wp ? strtoupper((string) ($body['reservedCode'] ?? '')) : 'RENUMBERED01'));
+    $order = ['id' => $id, 'code' => $code, 'total' => 238000, 'customer' => ['name' => 'Khách lẻ']];
+    if (!empty($body['offlineCreatedAt'])) $order['offlineReview'] = ['outcome' => $mode === 'pending' ? 'pending_approval' : 'posted', 'reasons' => []];
+    $okres = ['ok' => true, 'data' => ['order' => $order, 'nextReservedCodes' => [], 'einvoiceReview' => ['required' => false, 'lines' => [], 'warnings' => []]]];
     switch ($mode) {
-        case 'ok': $out(201, ['ok' => true, 'data' => ['order' => $order, 'nextReservedCodes' => [], 'einvoiceReview' => ['required' => false, 'lines' => [], 'warnings' => []]]]);
-        case 'dup': header('Idempotent-Replayed: true'); $out(200, ['ok' => true, 'data' => ['order' => $order, 'nextReservedCodes' => [], 'einvoiceReview' => ['required' => false, 'lines' => [], 'warnings' => []]]]);
+        case 'ok': case 'pending': $out(201, $okres);
+        case 'dup': header('Idempotent-Replayed: true'); $out(200, $okres);
         case 'conflict': $err(409, 'CONFLICT', 'Đơn đã nhận với nội dung khác', ['reason' => 'POS_ORDER_ID_REUSED', 'orderId' => $id]);
         case 'validation': $err(422, 'VALIDATION_ERROR', 'Khách Nguyễn Văn A thiếu SĐT — 238.000đ', ['field' => 'customer']);
+        case 'bad400': $err(400, 'VALIDATION_ERROR', 'Mã không thuộc dãy của chi nhánh', ['field' => 'reservedCode', 'code' => $body['reservedCode'] ?? '']);
         case 'taken': $err(409, 'CONFLICT', 'Mã phiếu vừa được máy khác dùng — gửi lại đơn', ['reason' => 'POS_CODE_TAKEN']);
+        case 'taken_wp': $err(409, 'CONFLICT', 'Số WP đã thuộc đơn khác', ['reason' => 'POS_CODE_TAKEN', 'codeSource' => 'wp', 'code' => $code, 'field' => 'reservedCode']);
+        case 'period': $err(409, 'PERIOD_LOCKED', 'Kỳ đã khoá');
+        case 'posting': $err(422, 'POSTING_FAILED', 'Định khoản lỗi');
         case 'e500': $err(500, 'INTERNAL', 'Lỗi máy chủ');
         case 'e503': $err(503, 'UNAVAILABLE', 'Bận');
         case 'html': http_response_code(502); header('Content-Type: text/html'); echo '<html>Bad gateway</html>'; exit;
-        case 'auth': $err(403, 'FORBIDDEN', 'Khoá không có quyền pos:sell');
-        case 'slow': sleep((int) ($ctl['slow'] ?? 5)); $out(201, ['ok' => true, 'data' => ['order' => $order]]);
+        case 'auth': $err(403, 'FORBIDDEN', 'Phiên thiếu quyền');
+        case 'slow': sleep((int) ($ctl['slow'] ?? 5)); $out(201, $okres);
     }
 }
 if ($method === 'GET' && $path === '/api/v1/m/phieu-ban/docs') {
@@ -47,14 +116,25 @@ if ($method === 'GET' && $path === '/api/v1/m/phieu-ban/docs') {
     $br = array_filter(array_map('trim', explode(',', (string) ($_GET['branchCodes'] ?? ''))));
     $rows = array_values(array_filter((array) ($ctl['docs'] ?? []), static function ($d) use ($br) {
         if (($d['docType'] ?? 'sale') !== ($_GET['docType'] ?? 'sale')) return false;
+        if (!empty($_GET['status']) && ($d['status'] ?? '') !== $_GET['status']) return false;
         if ($br && !in_array($d['branchCode'], $br, true)) return false;
         if (!empty($_GET['from']) && $d['docDate'] < $_GET['from']) return false;
         if (!empty($_GET['to']) && $d['docDate'] > $_GET['to']) return false;
         return true;
     }));
     $page = max(1, (int) ($_GET['page'] ?? 1));
-    $size = max(1, (int) ($_GET['pageSize'] ?? 50));
-    $out(200, ['ok' => true, 'data' => array_slice($rows, ($page - 1) * $size, $size), 'meta' => ['total' => count($rows), 'page' => $page, 'pageSize' => $size]]);
+    $size = (int) ($_GET['pageSize'] ?? 50);
+    if ($size < 1 || $size > 500) $err(400, 'VALIDATION_ERROR', 'pageSize 1–500', ['field' => 'pageSize']);
+    // Danh sách: phần đầu phiếu — bỏ dòng hàng để bắt buộc đọc chi tiết.
+    $list = array_map(static function ($d) { unset($d['lines'], $d['payments']); return $d; }, array_slice($rows, ($page - 1) * $size, $size));
+    $out(200, ['ok' => true, 'data' => $list, 'meta' => ['total' => count($rows), 'page' => $page, 'pageSize' => $size]]);
+}
+if ($method === 'GET' && preg_match('#^/api/v1/m/phieu-ban/docs/([0-9a-f-]{36})$#i', $path, $m)) {
+    if (in_array($m[1], (array) ($ctl['detail_fail'] ?? []), true)) $err(500, 'INTERNAL', 'Lỗi máy chủ');
+    foreach ((array) ($ctl['docs'] ?? []) as $d) {
+        if ($d['id'] === $m[1]) $out(200, ['ok' => true, 'data' => $d]);
+    }
+    $err(404, 'NOT_FOUND', 'Không có phiếu');
 }
 if ($method === 'GET' && $path === '/api/v1/m/pos/shifts/current') {
     $m = $ctl['shift'] ?? 'none';

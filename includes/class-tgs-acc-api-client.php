@@ -23,6 +23,9 @@ class TGS_Acc_Api_Client
     private $headers = [];
     /** @var int blog mà client gọi thay (0 = không gắn blog) */
     private $blog = 0;
+    // [2026-12-24 Nguyễn Văn Thủy] G6b — phiên Core (vé WordPress đổi qua /api/v1/auth/wp-sso, TGS_Acc_Ketoan_Session) thay khoá API (đóng góp)
+    /** @var string phiên Core gửi ở Authorization: Bearer (rỗng = dùng khoá API như cũ) */
+    private $bearer = '';
 
     // [2026-11-22 06:30 PM Johnny Chu - Chu Hoàng Anh] OKT-CAU-DAO — thời gian chờ cho cả request hiện tại (gửi tức thời đặt 5 s rồi trả lại 0).
     /** @var int */
@@ -64,6 +67,19 @@ class TGS_Acc_Api_Client
         if ($key === '' && $cur > 0 && TGS_Acc_Config::key_mode($cur) === 'install') {
             $this->use_install($cur);
         }
+    }
+
+    /**
+     * Client gọi bằng PHIÊN Core (Authorization: Bearer) thay khoá API — không gửi X-Api-Key / X-OKT-* (đơn vị, người, chi nhánh nằm
+     * trong phiên). Dùng cho lệnh cần quyền module mà khoá website không có (pos:sell, phieu-ban:read — G6b).
+     */
+    public static function session($base, $token)
+    {
+        $c = self::raw($base !== '' ? $base : ' ', ' ');
+        $c->base = rtrim((string) $base, '/');
+        $c->key = '';
+        $c->bearer = (string) $token;
+        return $c;
     }
 
     /** Client đúng URL + khoá truyền vào (không lấy mặc định của blog hiện tại; '' giữ nguyên là rỗng). */
@@ -113,7 +129,7 @@ class TGS_Acc_Api_Client
 
     public function ready()
     {
-        return $this->base !== '' && $this->key !== '';
+        return $this->base !== '' && ($this->key !== '' || $this->bearer !== '');
     }
 
     /**
@@ -160,6 +176,14 @@ class TGS_Acc_Api_Client
     {
         $res = $this->request('POST', $path, $body);
         return is_wp_error($res) ? $res : (array) $res['data'];
+    }
+
+    // [2026-12-24 Nguyễn Văn Thủy] G6b — lệnh công khai (không gửi khoá): đổi vé WordPress lấy phiên ở /api/v1/auth/wp-sso (đóng góp)
+    /** POST JSON không kèm khoá API. @return array|WP_Error `data` của phản hồi */
+    public function post_public($path, array $body)
+    {
+        $res = $this->request('POST', $path, $body, false);
+        return is_wp_error($res) ? $res : (array) ($res['data'] ?? []);
     }
 
     // [2026-11-24 08:40 PM Johnny Chu - Chu Hoàng Anh] SW4b-1 — dựng sẵn tenant: PUT nhóm hàng (?new=1), bảng giá, gán chi nhánh.
@@ -317,7 +341,7 @@ class TGS_Acc_Api_Client
         $args = [
             'method'  => $method,
             'timeout' => $this->timeout ?: (self::$request_timeout ?: ((int) TGS_Acc_Config::get('timeout') ?: 60)),
-            'headers' => ['X-Api-Key' => $this->key, 'Accept' => 'application/json'] + $this->headers,
+            'headers' => ($this->bearer !== '' ? ['Authorization' => 'Bearer ' . $this->bearer] : ['X-Api-Key' => $this->key]) + ['Accept' => 'application/json'] + $this->headers,
         ];
         if ($body !== null) {
             $args['headers']['Content-Type'] = 'application/json';
@@ -358,7 +382,9 @@ class TGS_Acc_Api_Client
                 TGS_Acc_Install::mark($this->blog, $reason === 'BLOG_UNKNOWN' ? 'unknown' : ((string) ($err['details']['status'] ?? '') ?: 'pending'));
                 $msg = TGS_Acc_Install::HOLD_MSG . ' — ' . $msg;
             }
-            return new WP_Error((string) ($err['code'] ?? 'ketoan_error'), $msg, ['status' => $code, 'reason' => $reason]);
+            // [2026-12-24 Nguyễn Văn Thủy] G6b — kèm details.codeSource / field (NT-BH-140: POS_CODE_TAKEN của số WP là lỗi hẳn) (đóng góp)
+            return new WP_Error((string) ($err['code'] ?? 'ketoan_error'), $msg, ['status' => $code, 'reason' => $reason,
+                'code_source' => (string) ($err['details']['codeSource'] ?? ''), 'field' => (string) ($err['details']['field'] ?? '')]);
         }
         if ($this->blog > 0 && isset($this->headers['X-OKT-Blog']) && TGS_Acc_Install::status($this->blog) !== 'active') {
             TGS_Acc_Install::mark($this->blog, 'active'); // gọi được bằng (khoá cài đặt, blog) = blog đã nối
