@@ -45,7 +45,7 @@
  *                                           {base_prefix}tgs_acc_md_* có phiên bản (chỉ lưu, POS chưa đọc); wp tgs-acc masterdata
  *   includes/class-tgs-acc-catalog-sync.php DANH MỤC HÀNG: kéo mặt hàng / ĐVT / bảng giá / giá từ kế toán vào các bảng global
  *                                           (bật catalog_from_erp: cron 5 phút + khoá sửa bên này); nạp ban đầu: tools/danh-muc-hang.php
- *   includes/class-tgs-acc-ketoan-session.php G6b — phiên Core theo blog + chi nhánh (vé WordPress → /api/v1/auth/wp-sso), đệm, đổi lại khi 401
+ *   includes/class-tgs-acc-ketoan-session.php G6b — phiên kế toán của thu ngân (vé tgs_pos → /api/v1/auth/wp-sso), đệm theo blog + người dùng, đổi lại khi 401
  *   includes/class-tgs-acc-pos-local.php    G6b — shop nguồn `local` của tgs_pos: gắn đường gửi hộp thư đi (POST /m/pos/orders, offlineCreatedAt,
  *                                           số WP), quét BH10 hằng đêm vào local_ledger qua hộp nhận + luật G2, báo ca kế toán khi đổi nguồn
  *   includes/class-tgs-acc-events.php       SỰ KIỆN: hứng mọi lần ghi phiếu → JSONL theo ngày (uploads/tgs-acc-events) → gửi ERP tức thời,
