@@ -516,6 +516,8 @@ final class TGS_Acc_Pos_Local
             return true;
         }
         $st = (string) ($r['status'] ?? '');
+        // [2026-12-25 Võ Hoàng] G7 — phiếu bán vừa ghi về sổ shop: trừ hạn mức khuyến mãi tại chỗ (TGS_Acc_Promo_Local::on_bh10_doc) (đóng góp)
+        if ($st === 'applied' && $status === 'approved') do_action('tgs_acc_bh10_doc_applied', $blog, $kind, $id, ($evt['data']['doc'] ?? []) + ['branchCode' => $branch]);
         if ($st === 'applied') $sum[$status === 'cancelled' ? 'cancelled' : ($kind === 'sale_return' ? 'returns' : 'applied')]++;
         elseif ($st === 'held' || $st === 'ignored') $sum['held']++;
         elseif ($st === 'refused') $sum['refused']++;
