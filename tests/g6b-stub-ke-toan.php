@@ -14,6 +14,10 @@
  *   GET  /api/v1/m/phieu-ban/docs  control.docs = [TradeDoc…] lọc docType / status / branchCodes / from / to, lật trang; docs_mode = ok | e500
  *   GET  /api/v1/m/phieu-ban/docs/:id  chi tiết; bản ghi khác chi nhánh phiên → 403 (control.detail_fail = [id…] → 500)
  *   GET  /api/v1/m/pos/shifts/current  control.shift = open | none | e500 | slow
+ *   [2026-12-25 Võ Hoàng] G8 — danh mục đối tượng bằng KHOÁ API (X-Api-Key, như kế toán thật: catalog:read / catalog:write):
+ *   GET  /api/v1/partners?search=    lọc <dir>/partners.json theo mã / SĐT; control.partners = ok | e503 | e403 | e500
+ *   POST /api/v1/partners/upsert     theo mã: có thì sửa (ô trống / vắng giữ giá trị cũ — như core.partner.upsert), chưa có thì thêm;
+ *                                    control.upsert = ok | e503 | e403 | bad422; ghi calls: mã + tên trường gửi (không giá trị)
  */
 // [2026-12-24 Nguyễn Văn Thủy] G6b — máy kế toán giả cho bài kiểm cầu nối shop nguồn local (đóng góp)
 $dir = getenv('G6B_STUB_DIR') ?: sys_get_temp_dir();
@@ -142,6 +146,34 @@ if ($method === 'GET' && preg_match('#^/api/v1/m/phieu-ban/docs/([0-9a-f-]{36})$
         }
     }
     $err(404, 'NOT_FOUND', 'Không có phiếu');
+}
+if (in_array($path, ['/api/v1/partners', '/api/v1/partners/upsert'], true)) {
+    if ($h('X-Api-Key') === '') $err(401, 'UNAUTHORIZED', 'Thiếu khoá API');
+    $parts = $state('partners');
+    if ($method === 'GET') {
+        $m = $ctl['partners'] ?? 'ok';
+        if ($m === 'e503') $err(503, 'UNAVAILABLE', 'Bận');
+        if ($m === 'e500') $err(500, 'INTERNAL', 'Lỗi máy chủ');
+        if ($m === 'e403') $err(403, 'FORBIDDEN', 'Khoá thiếu catalog:read');
+        $q = (string) ($_GET['search'] ?? '');
+        $rows = array_values(array_filter($parts, static function ($p) use ($q) { return $q === '' || strpos((string) $p['code'], $q) !== false || strpos((string) ($p['phone'] ?? ''), $q) !== false || strpos((string) ($p['mobile'] ?? ''), $q) !== false; }));
+        $out(200, ['ok' => true, 'data' => $rows, 'meta' => ['total' => count($rows), 'page' => 1, 'pageSize' => 50]]);
+    }
+    if ($method === 'POST') {
+        $m = $ctl['upsert'] ?? 'ok';
+        if ($m === 'e503') $err(503, 'UNAVAILABLE', 'Bận');
+        if ($m === 'e403') $err(403, 'FORBIDDEN', 'Khoá thiếu catalog:write');
+        if ($m === 'bad422' || empty($body['code']) || empty($body['name'])) $err(422, 'VALIDATION_ERROR', 'Thiếu mã / tên', ['field' => 'name']);
+        $code = (string) $body['code'];
+        $cur = $parts[$code] ?? ['id' => 'p-' . (count($parts) + 1), 'code' => $code, 'kind' => 'customer', 'isActive' => true];
+        foreach (['name', 'kind', 'phone', 'address', 'taxCode', 'email', 'createdBy'] as $k) {
+            if (isset($body[$k]) && trim((string) $body[$k]) !== '') $cur[$k] = (string) $body[$k];
+        }
+        $parts[$code] = $cur;
+        $state('partners', $parts);
+        file_put_contents($dir . '/calls.jsonl', json_encode(['t' => microtime(true), 'm' => 'UPSERT', 'path' => $path, 'code' => $code, 'fields' => array_keys((array) $body)], JSON_UNESCAPED_UNICODE) . "\n", FILE_APPEND);
+        $out(200, ['ok' => true, 'data' => ['id' => $cur['id'], 'code' => $code]]);
+    }
 }
 if ($method === 'GET' && $path === '/api/v1/m/pos/shifts/current') {
     $m = $ctl['shift'] ?? 'none';

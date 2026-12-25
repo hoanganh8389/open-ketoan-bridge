@@ -23,6 +23,8 @@
  *    (phiên thu ngân, pos:sell). Thân = payload.draft NGUYÊN VẸN (số WP `reservedCode`, `offlineCreatedAt`, `branchCode`, `shiftId`) + `codeSource: "wp"`
  *    (NT-BH-140: kế toán dùng nguyên số WP, nâng bộ đếm). Header Idempotency-Key `pos-order:<id đơn>` + X-Branch. Chưa nối hoặc shop
  *    đang tạm dừng (wp tgs-acc pause) → KHÔNG gắn (dòng chờ, không tính lần thử; tgs_pos ghi NO_TRANSPORT).
+ *    [2026-12-25 Võ Hoàng] G8: topic `pos.customer` (khách tạo / sửa ở WP) → send_customer(): POST /api/v1/partners/upsert bằng khoá cổng kế
+ *    toán của blog (kênh NT-BH-035 / 106 đang dùng, catalog:read + catalog:write — không mở rộng), gộp theo SĐT, chỉ trường WP đổi.
  *    Kết quả (classify(), NT-BH-140 §5):
  *      2xx (đơn mới / đơn cũ khi gửi lại)               → ok + biên nhận {orderId, orderCode, outcome, docKey?, reservedCode, codeMatch, at}
  *      mất mạng / quá giờ / không phải JSON / 5xx / 401 / 403 / 408 / 425 / 429 / blog chưa nối / PERIOD_LOCKED / POSTING_FAILED /
@@ -134,6 +136,8 @@ final class TGS_Acc_Pos_Local
     public static function send($topic, array $payload, array $row)
     {
         $oid = (int) ($row['outbox_id'] ?? 0);
+        // [2026-12-25 Võ Hoàng] G8: khách tạo / sửa ở WP của shop nguồn local (đóng góp)
+        if ((string) $topic === 'pos.customer') return self::send_customer($payload, $oid);
         if ((string) $topic !== 'pos.order') {
             return self::fail($oid, '', ['ok' => false, 'permanent' => true, 'error' => 'POS_OUTBOX_TOPIC: cầu nối chưa gửi loại ' . substr((string) $topic, 0, 40)]);
         }
@@ -164,6 +168,91 @@ final class TGS_Acc_Pos_Local
             return self::fail($oid, $id, self::classify($res));
         }
         return ['ok' => true, 'receipt' => self::receipt($res, $draft)];
+    }
+
+    /** Trường khách gửi kế toán (tên trường core.partner.upsert). */
+    const CUSTOMER_FIELDS = ['name', 'address', 'taxCode', 'email'];
+
+    /**
+     * [2026-12-25 Võ Hoàng] G8 — dòng hộp thư `pos.customer` (tgs_pos TGS_POS_Local_Customers): khách tạo / sửa ở WP của shop nguồn `local`
+     * → POST /api/v1/partners/upsert (core.partner.upsert), GỘP THEO SĐT. Danh tính: khoá cổng kế toán của blog (TGS_Acc_Api_Client::for_blog —
+     * đúng kênh cổng thêm khách NT-BH-035 / sửa khách NT-BH-106 đang dùng, catalog:read + catalog:write); KHÔNG mở rộng khoá, không dùng
+     * phiên thu ngân. Bước:
+     *   1. Tra đối tượng theo SĐT (find_partner_by_phone). Có mà khoá / không phải khách → lỗi hẳn PARTNER_UNUSABLE (kế toán phải mở lại).
+     *   2. Mã gửi = mã đối tượng có sẵn (gộp theo SĐT), không có thì SĐT. Chỉ gửi các trường WP đổi (ô khác kế toán giữ nguyên); khách
+     *      chưa có ở kế toán thì gửi kèm SĐT + createdBy.
+     *   3. Bản sửa sau thắng theo trường: kế toán đang có giá trị khác cả `base` (giá trị WP biết trước khi sửa) lẫn giá trị WP mới = hai bên
+     *      cùng sửa khi kế toán sập; kế toán không trả giờ sửa → bản WP (sửa sau cùng bên gửi biết) được ghi, biên nhận liệt kê `conflicts`.
+     * Biên nhận: { status: created | updated | unchanged, partnerCode, conflicts: [{field, ketoan, wp}], at }.
+     * Lỗi: như đơn (classify — 5xx / 401 / 403 / mất mạng = chờ; 4xx khác = hẳn). Nhật ký lỗi chỉ mã lỗi, không SĐT / tên.
+     */
+    public static function send_customer(array $payload, $oid = 0)
+    {
+        $phone = TGS_Acc_Api_Client::phone_digits((string) ($payload['phone'] ?? ''));
+        if (strlen($phone) === 11 && strpos($phone, '84') === 0) $phone = '0' . substr($phone, 2);
+        if (!preg_match('/^0\d{9}$/', $phone)) {
+            return self::fail($oid, '', ['ok' => false, 'permanent' => true, 'error' => 'POS_OUTBOX_PAYLOAD: thiếu SĐT khách']);
+        }
+        $fields = is_array($payload['fields'] ?? null) ? $payload['fields'] : [];
+        $client = TGS_Acc_Api_Client::for_blog((int) get_current_blog_id());
+        if (!$client->ready()) {
+            return self::fail($oid, '', ['ok' => false, 'error' => 'KETOAN_NOT_CONFIGURED: blog chưa có URL / khoá kế toán']);
+        }
+        $keep = TGS_Acc_Api_Client::$request_timeout;
+        TGS_Acc_Api_Client::$request_timeout = max(1, (int) apply_filters('tgs_acc_pos_local_send_timeout', self::SEND_TIMEOUT));
+        try {
+            $found = $client->find_partner_by_phone($phone);
+            if (is_wp_error($found)) return self::fail($oid, 'customer', self::classify($found));
+            if ($found && !TGS_Acc_Api_Client::is_active_customer((array) $found)) {
+                return self::fail($oid, 'customer', ['ok' => false, 'permanent' => true, 'error' => 'PARTNER_UNUSABLE: SĐT thuộc đối tượng đang khoá hoặc không phải khách hàng bên kế toán']);
+            }
+            $found = $found ? (array) $found : null;
+            $plan = self::customer_plan($phone, $fields, $found, (string) ($payload['name'] ?? ''), (string) ($payload['createdBy'] ?? ''));
+            if ($plan['body'] === null) {
+                return ['ok' => true, 'receipt' => ['status' => 'unchanged', 'partnerCode' => $plan['code'], 'conflicts' => [], 'at' => gmdate('c')]];
+            }
+            $res = $client->post_json('/api/v1/partners/upsert', $plan['body']);
+        } finally {
+            TGS_Acc_Api_Client::$request_timeout = $keep;
+        }
+        if (is_wp_error($res)) return self::fail($oid, 'customer', self::classify($res));
+        $code = (string) ($res['code'] ?? '') ?: $plan['code'];
+        return ['ok' => true, 'receipt' => ['status' => $found ? 'updated' : 'created', 'partnerCode' => $code, 'conflicts' => $plan['conflicts'], 'at' => gmdate('c')]];
+    }
+
+    /**
+     * Thân upsert + xung đột (hàm thuần). @param array|null $found đối tượng kế toán có SĐT này
+     * @return array{code:string, body:array|null, conflicts:array}  body null = không có gì phải gửi
+     */
+    public static function customer_plan($phone, array $fields, $found, $name = '', $created_by = '')
+    {
+        $code = $found ? ((string) ($found['code'] ?? '') ?: $phone) : $phone;
+        $send = [];
+        $conflicts = [];
+        foreach (self::CUSTOMER_FIELDS as $f) {
+            if (!isset($fields[$f]) || !is_array($fields[$f])) continue;
+            $v = trim((string) ($fields[$f]['value'] ?? ''));
+            if ($v === '') continue;
+            $acct = $found ? trim((string) ($found[$f] ?? '')) : '';
+            if ($found && $acct === $v) continue;
+            $base = trim((string) ($fields[$f]['base'] ?? ''));
+            if ($found && $acct !== '' && $acct !== $base) $conflicts[] = ['field' => $f, 'ketoan' => $acct, 'wp' => $v];
+            $send[$f] = $v;
+        }
+        if (!$send && $found) return ['code' => $code, 'body' => null, 'conflicts' => []];
+        $nm = $send['name'] ?? ($found ? (string) ($found['name'] ?? '') : '');
+        if ($nm === '') $nm = trim((string) $name) !== '' ? trim((string) $name) : $phone;
+        $kind = $found && in_array((string) ($found['kind'] ?? ''), ['customer', 'supplier', 'other'], true) ? (string) $found['kind'] : 'customer';
+        $body = ['code' => $code, 'name' => $nm, 'kind' => $kind];
+        foreach (['address', 'taxCode', 'email'] as $f) {
+            if (isset($send[$f])) $body[$f] = $send[$f];
+        }
+        if (!$found) {
+            $body['phone'] = $phone;
+            $by = trim((string) $created_by);
+            if ($by !== '') $body['createdBy'] = mb_substr($by, 0, 120);
+        }
+        return ['code' => $code, 'body' => $body, 'conflicts' => $conflicts];
     }
 
     /**
