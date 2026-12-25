@@ -48,6 +48,8 @@
  *   includes/class-tgs-acc-ketoan-session.php G6b — phiên kế toán của thu ngân (vé tgs_pos → /api/v1/auth/wp-sso), đệm theo blog + người dùng, đổi lại khi 401
  *   includes/class-tgs-acc-pos-local.php    G6b — shop nguồn `local` của tgs_pos: gắn đường gửi hộp thư đi (POST /m/pos/orders, offlineCreatedAt,
  *                                           số WP), quét BH10 hằng đêm vào local_ledger qua hộp nhận + luật G2, báo ca kế toán khi đổi nguồn
+ *   includes/class-tgs-acc-promo-local.php  G7 — kéo chương trình KM BH18 + hạn mức (5 phút, khoá website catalog:read) vào bảng mạng của tgs_pos
+ *                                           cho shop nguồn `local`; trừ hạn mức khi quét BH10
  *   includes/class-tgs-acc-events.php       SỰ KIỆN: hứng mọi lần ghi phiếu → JSONL theo ngày (uploads/tgs-acc-events) → gửi ERP tức thời,
  *                                           lỗi thì cron gửi lại; plugin tự bắn: do_action('tgs_acc/event', 'ledger', $id)
  *   admin/page-cong-ke-toan.php             khung trang; assets/*.js|css giao diện
@@ -100,6 +102,7 @@ require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-einvoice-bh10.php'; /
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-ketoan-events.php'; // cửa nhận sự kiện kế toán /wp-json/tgs-acc/v1/ketoan-events
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-ketoan-session.php'; // [2026-12-24 Nguyễn Văn Thủy] G6b — phiên kế toán từ vé thu ngân của tgs_pos đổi qua /api/v1/auth/wp-sso (khoá website không mở rộng)
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-pos-local.php'; // [2026-12-24 Nguyễn Văn Thủy] G6b — shop nguồn local của tgs_pos: đường gửi hộp thư đi, quét BH10 hằng đêm, ca kế toán khi đổi nguồn
+require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-promo-local.php'; // [2026-12-25 Võ Hoàng] G7 — kéo chương trình KM BH18 + hạn mức về bảng mạng của tgs_pos cho shop nguồn local (5 phút), trừ hạn mức khi quét BH10
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-branch-sync.php'; // chi nhánh bên kế toán tự có khi gắn site (phân cấp / site mới)
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-supplier-sync.php'; // NCC lấy từ phần mềm kế toán (đồng bộ vào wp_global_supplier) // menu "Kế toán": nhúng phần mềm kế toán trong trang quản trị
 
