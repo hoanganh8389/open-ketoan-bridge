@@ -29,6 +29,13 @@
  *    (phiên thu ngân, pos:sell, Idempotency-Key `qr-confirm-<id>` — đúng khoá máy bán dùng); topic `pos.cancel` (huỷ đơn chờ) → POST
  *    /orders/:id/cancel (phiên thu ngân thu hẹp về pos:cancel — vé thu ngân vốn có). Dòng `pos.order` cùng đơn chưa gửi xong → chờ
  *    (unreachable WAIT_ORDER, không tính lần thử). Xác nhận tay tới kế toán sau ngày bán → kế toán trả POS_QR_EXPIRED → lỗi hẳn (đối soát báo).
+ *    [2026-12-25 Võ Hoàng] G8: topic `pos.return` (phiếu trả ở WP) → send_return(): POST /api/v1/m/pos/returns; `pos.exchange` (đổi hàng ở WP:
+ *    phiếu trả + đơn mới) → POST /api/v1/m/pos/exchanges {id, return, order(codeSource wp)} — phiên thu ngân thu hẹp về pos:return (vé
+ *    thu ngân vốn có), thu ngân = payload.userId. Đơn gốc chưa tới kế toán → chờ (WAIT_ORDER). Kế toán tính hạn trả theo NGÀY GỬI: quá hạn
+ *    ở kế toán (POS_RETURN_EXPIRED — kể cả phiếu đã được người được giao ở WP duyệt) → gửi yêu cầu trả quá hạn id cố định
+ *    `wpa-<băm id phiếu>` (POST /return-approvals, lý do + ghi chú kèm người duyệt ở WP), chờ (WAIT_APPROVAL, không tính lần thử) tới khi
+ *    kế toán duyệt rồi gửi lại kèm approvalId; bị từ chối → lỗi hẳn (đối soát báo). Lần sau thấy yêu cầu đó đã có (GET /return-approvals/:id)
+ *    thì đi thẳng đường có duyệt (khoá Idempotency-Key riêng `...:<approvalId>`).
  *    Kết quả (classify(), NT-BH-140 §5):
  *      2xx (đơn mới / đơn cũ khi gửi lại)               → ok + biên nhận {orderId, orderCode, outcome, docKey?, reservedCode, codeMatch, at}
  *      mất mạng / quá giờ / không phải JSON / 5xx / 401 / 403 / 408 / 425 / 429 / blog chưa nối / PERIOD_LOCKED / POSTING_FAILED /
@@ -143,6 +150,8 @@ final class TGS_Acc_Pos_Local
         // [2026-12-25 Võ Hoàng] G8: khách tạo / sửa ở WP của shop nguồn local (đóng góp)
         if ((string) $topic === 'pos.customer') return self::send_customer($payload, $oid);
         if (isset(self::ORDER_ACTIONS[(string) $topic])) return self::send_order_action((string) $topic, $payload, $oid);
+        // [2026-12-25 Võ Hoàng] G8: phiếu trả / đổi hàng ở WP của shop nguồn local (đóng góp)
+        if ((string) $topic === 'pos.return' || (string) $topic === 'pos.exchange') return self::send_return((string) $topic, $payload, $oid);
         if ((string) $topic !== 'pos.order') {
             return self::fail($oid, '', ['ok' => false, 'permanent' => true, 'error' => 'POS_OUTBOX_TOPIC: cầu nối chưa gửi loại ' . substr((string) $topic, 0, 40)]);
         }
@@ -220,13 +229,124 @@ final class TGS_Acc_Pos_Local
         return ['ok' => true, 'receipt' => ['orderId' => $id, 'status' => (string) (((array) $res)['status'] ?? ''), 'at' => gmdate('c')]];
     }
 
-    /** Trạng thái dòng hộp thư `pos.order` của đơn ở blog đang đứng ('' = không có). */
+    /** Trạng thái dòng hộp thư ghi đơn (`pos.order`, hoặc `pos.exchange` — đơn mới của đổi hàng) ở blog đang đứng ('' = không có). */
     private static function order_row_state($order_id)
     {
         global $wpdb;
         $t = $wpdb->prefix . 'tgs_pos_outbox';
         if ($wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $t)) !== $t) return '';
-        return (string) $wpdb->get_var($wpdb->prepare("SELECT status FROM {$t} WHERE topic = 'pos.order' AND ref_id = %s", (string) $order_id));
+        return (string) $wpdb->get_var($wpdb->prepare("SELECT status FROM {$t} WHERE topic IN ('pos.order', 'pos.exchange') AND ref_id = %s ORDER BY outbox_id DESC LIMIT 1", (string) $order_id));
+    }
+
+    const RETURNS_PATH = '/api/v1/m/pos/returns';
+    const EXCHANGES_PATH = '/api/v1/m/pos/exchanges';
+    const APPROVALS_PATH = '/api/v1/m/pos/return-approvals';
+    /** Quyền phiên cho phiếu trả / đổi / yêu cầu trả quá hạn (vé thu ngân vốn có pos:return). */
+    const PERMS_RETURN = ['pos:return'];
+
+    /** Id yêu cầu trả quá hạn cầu nối gửi kế toán cho một phiếu WP (cố định → gửi lại không tạo yêu cầu mới). */
+    public static function approval_id($return_id)
+    {
+        return 'wpa-' . substr(hash('sha256', (string) $return_id), 0, 32);
+    }
+
+    /**
+     * [2026-12-25 Võ Hoàng] G8 — dòng hộp thư `pos.return` / `pos.exchange` (tgs_pos TGS_POS_Local_Returns) → kế toán, phiên thu ngân của phiếu.
+     * Biên nhận {returnId, returnCode, orderId?, orderCode?, approvalId?, at}. Lỗi như đơn (classify); quá hạn → xin duyệt ở kế toán, chờ.
+     */
+    public static function send_return($topic, array $payload, $oid = 0)
+    {
+        $exchange = $topic === 'pos.exchange';
+        $ret = $exchange ? (is_array($payload['return'] ?? null) ? $payload['return'] : []) : (is_array($payload['draft'] ?? null) ? $payload['draft'] : []);
+        $order = $exchange && is_array($payload['draft'] ?? null) ? $payload['draft'] : [];
+        $rid = (string) ($ret['id'] ?? '');
+        $orig = (string) ($ret['orderId'] ?? '');
+        $xid = $exchange ? (string) ($payload['exchangeId'] ?? $rid) : $rid;
+        $ok_id = static function ($v) { return $v !== '' && preg_match('/^[A-Za-z0-9._:-]{8,64}$/', $v); };
+        if (!$ok_id($rid) || !$ok_id($xid) || $orig === '' || ($exchange && !$ok_id((string) ($order['id'] ?? '')))) {
+            return self::fail($oid, $rid, ['ok' => false, 'permanent' => true, 'error' => 'POS_OUTBOX_PAYLOAD: thiếu id phiếu trả / đơn gốc / đơn mới']);
+        }
+        $blog = (int) get_current_blog_id();
+        if (!self::connected($blog)) {
+            return self::fail($oid, $rid, ['ok' => false, 'error' => 'KETOAN_NOT_CONFIGURED: blog chưa có URL / khoá kế toán / khoá đăng nhập WordPress']);
+        }
+        $state = self::order_row_state($orig);
+        if ($state !== 'sent') {
+            return ['ok' => false, 'unreachable' => true, 'error' => 'WAIT_ORDER: đơn gốc chưa tới kế toán (' . ($state === '' ? 'không có dòng đơn' : $state) . ')'];
+        }
+        $user = (int) ($payload['userId'] ?? 0) ?: self::cashier_of($blog, $orig, []);
+        if ($exchange) $order['codeSource'] = 'wp';
+        $apid = self::approval_id($rid);
+        $post = static function (TGS_Acc_Api_Client $c, $branch, $approval) use ($exchange, $ret, $order, $xid, $rid) {
+            $r = $ret;
+            $key = ($exchange ? 'pos-exchange:' . $xid : 'pos-return:' . $rid) . ($approval !== '' ? ':' . $approval : '');
+            if ($approval !== '') $r['approvalId'] = $approval;
+            $c = $c->with_headers(['Idempotency-Key' => $key, 'X-Branch' => $branch]);
+            return $exchange ? $c->post_json(self::EXCHANGES_PATH, ['id' => $xid, 'return' => $r, 'order' => $order]) : $c->post_json(self::RETURNS_PATH, $r);
+        };
+        $keep = TGS_Acc_Api_Client::$request_timeout;
+        TGS_Acc_Api_Client::$request_timeout = max(1, (int) apply_filters('tgs_acc_pos_local_send_timeout', self::SEND_TIMEOUT));
+        try {
+            $res = TGS_Acc_Ketoan_Session::call($blog, $user, self::PERMS_RETURN, static function (TGS_Acc_Api_Client $c, $branch) use ($post, $apid, $ret, $payload) {
+                // 1. Đã xin duyệt ở lần trước → đi thẳng đường có duyệt.
+                $ap = $c->get(self::APPROVALS_PATH . '/' . rawurlencode($apid));
+                if (is_wp_error($ap) && self::http_of($ap) !== 404) return $ap;
+                if (!is_wp_error($ap)) return self::after_approval((array) ($ap['data'] ?? $ap), $c, $branch, $post, $apid);
+                // 2. Gửi thường; kế toán báo quá hạn (tính theo ngày gửi) → xin duyệt.
+                $res = $post($c, $branch, '');
+                if (!is_wp_error($res) || (string) (($res->get_error_data() ?: [])['reason'] ?? '') !== 'POS_RETURN_EXPIRED') return $res;
+                $note = self::approval_note($payload);
+                $ap = $c->with_headers(['Idempotency-Key' => 'pos-return-approval:' . $apid, 'X-Branch' => $branch])->post_json(self::APPROVALS_PATH, array_filter([
+                    'id' => $apid, 'orderId' => (string) $ret['orderId'], 'branchCode' => (string) ($ret['branchCode'] ?? $branch) ?: $branch,
+                    'lines' => array_map(static function ($l) { return array_filter(['lineId' => (string) ($l['lineId'] ?? ''), 'qty' => $l['qty'] ?? 0, 'condition' => $l['condition'] ?? null], static function ($v) { return $v !== null; }); }, (array) ($ret['lines'] ?? [])),
+                    'refundMethod' => (string) ($ret['refundMethod'] ?? ''), 'reason' => (string) ($ret['reason'] ?? '') ?: 'Trả hàng ở website lúc kế toán sập',
+                    'note' => $note,
+                ], static function ($v) { return $v !== '' && $v !== null; }));
+                if (is_wp_error($ap)) return $ap;
+                return self::after_approval((array) $ap, $c, $branch, $post, $apid);
+            });
+        } finally {
+            TGS_Acc_Api_Client::$request_timeout = $keep;
+        }
+        if (is_array($res) && isset($res['__wait'])) return $res['__wait'];
+        if (is_wp_error($res)) return self::fail($oid, $rid, self::classify($res));
+        $r = $exchange ? (array) ($res['return'] ?? []) : (array) $res;
+        $o = $exchange ? (array) (($res['order'] ?? [])['order'] ?? []) : [];
+        $receipt = ['returnId' => $rid, 'returnCode' => (string) ($r['code'] ?? ''), 'at' => gmdate('Y-m-d\TH:i:s\Z')];
+        if (!empty($r['approval']['id'])) $receipt['approvalId'] = (string) $r['approval']['id'];
+        if ($exchange) $receipt += ['orderId' => (string) ($o['id'] ?? ($order['id'] ?? '')), 'orderCode' => (string) ($o['code'] ?? ''),
+            'reservedCode' => (string) ($order['reservedCode'] ?? ''), 'codeMatch' => (string) ($order['reservedCode'] ?? '') !== '' && strtoupper((string) ($o['code'] ?? '')) === strtoupper((string) $order['reservedCode'])];
+        return ['ok' => true, 'receipt' => $receipt];
+    }
+
+    /** Yêu cầu trả quá hạn ở kế toán → gửi phiếu kèm approvalId (đã duyệt / đã dùng), chờ (đang chờ), lỗi hẳn (bị từ chối). */
+    private static function after_approval(array $ap, TGS_Acc_Api_Client $c, $branch, callable $post, $apid)
+    {
+        $st = (string) ($ap['status'] ?? '');
+        if ($st === 'approved' || $st === 'used') return $post($c, $branch, $apid);
+        if ($st === 'rejected') {
+            return ['__wait' => ['ok' => false, 'permanent' => true, 'error' => 'POS_RETURN_APPROVAL_REJECTED: kế toán từ chối yêu cầu trả quá hạn ' . $apid]];
+        }
+        return ['__wait' => ['ok' => false, 'unreachable' => true, 'error' => 'WAIT_APPROVAL: chờ kế toán duyệt yêu cầu trả quá hạn ' . $apid . ' (kế toán tính hạn theo ngày nhận)']];
+    }
+
+    /** Ghi chú yêu cầu trả quá hạn: phiếu WP + người duyệt ở WP (nếu có). Không tiền, không khách. */
+    public static function approval_note(array $payload)
+    {
+        $code = (string) (($payload['return']['code'] ?? '') ?: ($payload['returnSnapshot']['code'] ?? ''));
+        $n = 'Phiếu trả lập ở website lúc kế toán sập' . ($code !== '' ? ' (số WP ' . $code . ')' : '') . '; kế toán nhận sau hạn trả.';
+        $la = is_array($payload['localApproval'] ?? null) ? $payload['localApproval'] : null;
+        if ($la) {
+            $n .= ' Đã được ' . ((string) ($la['decidedByName'] ?? '') ?: 'người được giao') . ' duyệt trả quá hạn ở website' . (!empty($la['decidedAt']) ? ' lúc ' . (string) $la['decidedAt'] : '') . '.';
+        }
+        return mb_substr($n, 0, 1000);
+    }
+
+    /** HTTP của lỗi gọi kế toán (0 = không tới được). */
+    private static function http_of(WP_Error $e)
+    {
+        $d = $e->get_error_data();
+        return is_array($d) ? (int) ($d['status'] ?? 0) : 0;
     }
 
     /** Trường khách gửi kế toán (tên trường core.partner.upsert). */

@@ -384,7 +384,9 @@ class TGS_Acc_Api_Client
             }
             // [2026-12-24 Nguyễn Văn Thủy] G6b — kèm details.codeSource / field (NT-BH-140: POS_CODE_TAKEN của số WP là lỗi hẳn) (đóng góp)
             return new WP_Error((string) ($err['code'] ?? 'ketoan_error'), $msg, ['status' => $code, 'reason' => $reason,
-                'code_source' => (string) ($err['details']['codeSource'] ?? ''), 'field' => (string) ($err['details']['field'] ?? '')]);
+                'code_source' => (string) ($err['details']['codeSource'] ?? ''), 'field' => (string) ($err['details']['field'] ?? ''),
+                // [2026-12-25 Võ Hoàng] G8 — yêu cầu trả quá hạn đang mở ở kế toán (POS_RETURN_APPROVAL_STATE) (đóng góp)
+                'approval_id' => (string) ($err['details']['approvalId'] ?? ''), 'detail_status' => is_scalar($err['details']['status'] ?? null) ? (string) $err['details']['status'] : '']);
         }
         if ($this->blog > 0 && isset($this->headers['X-OKT-Blog']) && TGS_Acc_Install::status($this->blog) !== 'active') {
             TGS_Acc_Install::mark($this->blog, 'active'); // gọi được bằng (khoá cài đặt, blog) = blog đã nối

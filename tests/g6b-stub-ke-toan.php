@@ -20,6 +20,12 @@
  *                                    control.upsert = ok | e503 | e403 | bad422; ghi calls: mã + tên trường gửi (không giá trị)
  *   POST /api/v1/m/pos/orders/:id/qr/confirm  (pos:sell) control.qr[<id>] = ok | expired | cancelled | mismatch | e503 → đơn completed
  *   POST /api/v1/m/pos/orders/:id/cancel      (pos:cancel) control.cancel[<id>] = ok | completed | e503 → đơn cancelled
+ *   [2026-12-25 Võ Hoàng] G8 — hoàn / đổi (pos:return):
+ *   POST /api/v1/m/pos/returns        control.returns[<id phiếu>] = ok | expired | e503 | reused; expired: không approvalId → 422
+ *                                     POS_RETURN_EXPIRED, có approvalId đã duyệt → nhận (yêu cầu → used); gửi lại cùng id → phiếu cũ
+ *   POST /api/v1/m/pos/exchanges      như trên theo control.exchanges[<id đổi>] (kiểm approvalId ở return), trả {return, order}
+ *   POST /api/v1/m/pos/return-approvals  lưu <dir>/approvals.json (pending), gửi lại cùng id → yêu cầu cũ; control.approval_post = ok | e503
+ *   GET  /api/v1/m/pos/return-approvals/:id  yêu cầu đã lưu, trạng thái ghi đè bởi control.approval_set[<id>] (approved | rejected); không có → 404
  */
 // [2026-12-24 Nguyễn Văn Thủy] G6b — máy kế toán giả cho bài kiểm cầu nối shop nguồn local (đóng góp)
 $dir = getenv('G6B_STUB_DIR') ?: sys_get_temp_dir();
@@ -79,6 +85,12 @@ $need = null;
 if (strpos($path, '/api/v1/m/pos/') === 0) $need = preg_match('#^/api/v1/m/pos/orders/[^/]+/cancel$#', $path) ? 'pos:cancel' : 'pos:sell';
 if (preg_match('#^/api/v1/m/pos/orders/([^/]+)/#', $path, $pm)) $log += ['orderId' => rawurldecode($pm[1]), 'source' => $body['source'] ?? null, 'amount' => $body['amount'] ?? null, 'reason' => $body['reason'] ?? null];
 if (strpos($path, '/api/v1/m/phieu-ban/') === 0) $need = 'phieu-ban:read';
+if (preg_match('#^/api/v1/m/pos/(returns|exchanges|return-approvals)(/|$)#', $path)) {
+    $need = 'pos:return';
+    if (is_array($body)) $log += ['approvalId' => $body['approvalId'] ?? ($body['return']['approvalId'] ?? null), 'returnId' => $body['return']['id'] ?? null,
+        'orderCodeSource' => $body['order']['codeSource'] ?? null, 'orderReserved' => $body['order']['reservedCode'] ?? null, 'origOrderId' => $body['orderId'] ?? ($body['return']['orderId'] ?? null),
+        'refundMethod' => $body['refundMethod'] ?? ($body['return']['refundMethod'] ?? null), 'note' => $body['note'] ?? null];
+}
 if ($need) {
     if (strpos($auth, 'Bearer ') !== 0) {
         file_put_contents($dir . '/calls.jsonl', json_encode($log, JSON_UNESCAPED_UNICODE) . "\n", FILE_APPEND);
@@ -197,5 +209,58 @@ if ($method === 'GET' && $path === '/api/v1/m/pos/shifts/current') {
     if ($m === 'e500') $err(500, 'INTERNAL', 'Lỗi máy chủ');
     if ($m === 'slow') sleep(10);
     $out(200, ['ok' => true, 'data' => $m === 'open' ? ['id' => 'ca-1', 'branchCode' => $_GET['branch'] ?? ''] : null]);
+}
+
+// [2026-12-25 Võ Hoàng] G8 — phiếu trả / đổi hàng / yêu cầu trả quá hạn do WP gửi bù (đóng góp)
+$approvalOf = static function ($id) use ($state, $ctl) {
+    $a = $state('approvals')[$id] ?? null;
+    if ($a && isset($ctl['approval_set'][$id])) $a['status'] = $ctl['approval_set'][$id];
+    if ($a && isset($state('approval_used')[$id])) $a['status'] = 'used';
+    return $a;
+};
+if ($method === 'GET' && preg_match('#^/api/v1/m/pos/return-approvals/([^/]+)$#', $path, $m)) {
+    $a = $approvalOf(rawurldecode($m[1]));
+    if (!$a) $err(404, 'NOT_FOUND', 'Không có yêu cầu');
+    $out(200, ['ok' => true, 'data' => $a]);
+}
+if ($method === 'POST' && $path === '/api/v1/m/pos/return-approvals') {
+    if (($ctl['approval_post'] ?? 'ok') === 'e503') $err(503, 'UNAVAILABLE', 'Bận');
+    $id = (string) ($body['id'] ?? '');
+    $all = $state('approvals');
+    if (!isset($all[$id])) {
+        $all[$id] = ['id' => $id, 'orderId' => $body['orderId'] ?? '', 'status' => 'pending', 'lines' => $body['lines'] ?? [], 'refundMethod' => $body['refundMethod'] ?? '', 'reason' => $body['reason'] ?? '', 'note' => $body['note'] ?? ''];
+        $state('approvals', $all);
+    }
+    $out(201, ['ok' => true, 'data' => $approvalOf($id)]);
+}
+if ($method === 'POST' && ($path === '/api/v1/m/pos/returns' || $path === '/api/v1/m/pos/exchanges')) {
+    $ex = $path === '/api/v1/m/pos/exchanges';
+    $id = (string) ($body['id'] ?? '');
+    $ret = $ex ? (array) ($body['return'] ?? []) : (array) $body;
+    $mode = $ctl[$ex ? 'exchanges' : 'returns'][$id] ?? 'ok';
+    if ($mode === 'e503') $err(503, 'UNAVAILABLE', 'Bận');
+    if ($mode === 'reused') $err(409, 'CONFLICT', 'Phiếu đã nhận với nội dung khác', ['reason' => 'POS_RETURN_ID_REUSED']);
+    $done = $state('returns_done');
+    $apid = (string) ($ret['approvalId'] ?? '');
+    if (!isset($done[$id])) {
+        if ($mode === 'expired') {
+            if ($apid === '') $err(422, 'VALIDATION_ERROR', 'Quá hạn trả: gửi yêu cầu trả quá hạn', ['reason' => 'POS_RETURN_EXPIRED', 'deadline' => '2026-12-01']);
+            $a = $approvalOf($apid);
+            if (!$a || $a['status'] !== 'approved') $err(409, 'CONFLICT', 'Yêu cầu chưa duyệt', ['reason' => 'POS_RETURN_APPROVAL_STATE', 'status' => $a['status'] ?? 'missing']);
+            $u = $state('approval_used');
+            $u[$apid] = $id;
+            $state('approval_used', $u);
+        }
+        $n = count($done) + 1;
+        $done[$id] = ['id' => (string) ($ret['id'] ?? $id), 'code' => 'CNTES.B' . str_pad((string) $n, 5, '0', STR_PAD_LEFT), 'orderId' => $ret['orderId'] ?? '', 'refundTotal' => 50000]
+            + ($apid !== '' ? ['approval' => ['id' => $apid, 'by' => 'Kế toán trưởng']] : []);
+        $state('returns_done', $done);
+    } else {
+        header('Idempotent-Replayed: true');
+    }
+    if (!$ex) $out(201, ['ok' => true, 'data' => $done[$id]]);
+    $o = (array) ($body['order'] ?? []);
+    $code = ($o['codeSource'] ?? '') === 'wp' ? strtoupper((string) ($o['reservedCode'] ?? '')) : 'RENUMBERED01';
+    $out(201, ['ok' => true, 'data' => ['return' => $done[$id], 'order' => ['order' => ['id' => $o['id'] ?? '', 'code' => $code], 'nextReservedCodes' => [], 'einvoiceReview' => ['required' => false]]]]);
 }
 $err(404, 'NOT_FOUND', 'Không có đường ' . $path);
