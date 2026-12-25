@@ -25,6 +25,10 @@
  *    đang tạm dừng (wp tgs-acc pause) → KHÔNG gắn (dòng chờ, không tính lần thử; tgs_pos ghi NO_TRANSPORT).
  *    [2026-12-25 Võ Hoàng] G8: topic `pos.customer` (khách tạo / sửa ở WP) → send_customer(): POST /api/v1/partners/upsert bằng khoá cổng kế
  *    toán của blog (kênh NT-BH-035 / 106 đang dùng, catalog:read + catalog:write — không mở rộng), gộp theo SĐT, chỉ trường WP đổi.
+ *    [2026-12-25 Võ Hoàng] G8: topic `pos.qr` (WP xác nhận đơn QR đã nhận tiền) → send_order_action(): POST /api/v1/m/pos/orders/:id/qr/confirm
+ *    (phiên thu ngân, pos:sell, Idempotency-Key `qr-confirm-<id>` — đúng khoá máy bán dùng); topic `pos.cancel` (huỷ đơn chờ) → POST
+ *    /orders/:id/cancel (phiên thu ngân thu hẹp về pos:cancel — vé thu ngân vốn có). Dòng `pos.order` cùng đơn chưa gửi xong → chờ
+ *    (unreachable WAIT_ORDER, không tính lần thử). Xác nhận tay tới kế toán sau ngày bán → kế toán trả POS_QR_EXPIRED → lỗi hẳn (đối soát báo).
  *    Kết quả (classify(), NT-BH-140 §5):
  *      2xx (đơn mới / đơn cũ khi gửi lại)               → ok + biên nhận {orderId, orderCode, outcome, docKey?, reservedCode, codeMatch, at}
  *      mất mạng / quá giờ / không phải JSON / 5xx / 401 / 403 / 408 / 425 / 429 / blog chưa nối / PERIOD_LOCKED / POSTING_FAILED /
@@ -138,6 +142,7 @@ final class TGS_Acc_Pos_Local
         $oid = (int) ($row['outbox_id'] ?? 0);
         // [2026-12-25 Võ Hoàng] G8: khách tạo / sửa ở WP của shop nguồn local (đóng góp)
         if ((string) $topic === 'pos.customer') return self::send_customer($payload, $oid);
+        if (isset(self::ORDER_ACTIONS[(string) $topic])) return self::send_order_action((string) $topic, $payload, $oid);
         if ((string) $topic !== 'pos.order') {
             return self::fail($oid, '', ['ok' => false, 'permanent' => true, 'error' => 'POS_OUTBOX_TOPIC: cầu nối chưa gửi loại ' . substr((string) $topic, 0, 40)]);
         }
@@ -168,6 +173,60 @@ final class TGS_Acc_Pos_Local
             return self::fail($oid, $id, self::classify($res));
         }
         return ['ok' => true, 'receipt' => self::receipt($res, $draft)];
+    }
+
+    /** [2026-12-25 Võ Hoàng] G8 — topic hộp thư → [đường kế toán (sau /orders/<id>), quyền phiên, tiền tố Idempotency-Key, trường thân] (đóng góp) */
+    const ORDER_ACTIONS = [
+        'pos.qr' => ['/qr/confirm', ['pos:sell'], 'qr-confirm-', ['source', 'amount', 'paymentRef', 'paidAt', 'note']],
+        'pos.cancel' => ['/cancel', ['pos:cancel'], 'pos-cancel:', ['reason']],
+    ];
+
+    /**
+     * [2026-12-25 Võ Hoàng] G8 — dòng hộp thư `pos.qr` / `pos.cancel` của shop nguồn `local` (tgs_pos TGS_POS_Local_Qr) → kế toán, bằng
+     * phiên thu ngân của đơn (như máy bán gọi khi kế toán sống). Đơn phải tới kế toán trước: dòng `pos.order` cùng id chưa `sent` → chờ.
+     * Kết quả như đơn (classify). Biên nhận {orderId, status, at}.
+     */
+    public static function send_order_action($topic, array $payload, $oid = 0)
+    {
+        [$suffix, $perms, $key, $fields] = self::ORDER_ACTIONS[$topic];
+        $id = (string) ($payload['orderId'] ?? '');
+        if ($id === '' || !preg_match('/^[A-Za-z0-9._:-]{8,64}$/', $id)) {
+            return self::fail($oid, $id, ['ok' => false, 'permanent' => true, 'error' => 'POS_OUTBOX_PAYLOAD: thiếu id đơn']);
+        }
+        $blog = (int) get_current_blog_id();
+        if (!self::connected($blog)) {
+            return self::fail($oid, $id, ['ok' => false, 'error' => 'KETOAN_NOT_CONFIGURED: blog chưa có URL / khoá kế toán / khoá đăng nhập WordPress']);
+        }
+        $order_state = self::order_row_state($id);
+        if ($order_state !== 'sent') {
+            return ['ok' => false, 'unreachable' => true, 'error' => 'WAIT_ORDER: đơn chưa tới kế toán (' . ($order_state === '' ? 'không có dòng pos.order' : $order_state) . ')'];
+        }
+        $body = [];
+        foreach ($fields as $f) {
+            if (isset($payload[$f]) && $payload[$f] !== '') $body[$f] = $payload[$f];
+        }
+        if ($topic === 'pos.cancel' && empty($body['reason'])) $body['reason'] = 'Huỷ đơn chờ thanh toán ở website (kế toán sập)';
+        $user = self::cashier_of($blog, $id, $payload);
+        $keep = TGS_Acc_Api_Client::$request_timeout;
+        TGS_Acc_Api_Client::$request_timeout = max(1, (int) apply_filters('tgs_acc_pos_local_send_timeout', self::SEND_TIMEOUT));
+        try {
+            $res = TGS_Acc_Ketoan_Session::call($blog, $user, $perms, static function (TGS_Acc_Api_Client $c, $branch) use ($id, $body, $suffix, $key) {
+                return $c->with_headers(['Idempotency-Key' => $key . $id, 'X-Branch' => $branch])->post_json(self::ORDERS_PATH . '/' . rawurlencode($id) . $suffix, $body);
+            });
+        } finally {
+            TGS_Acc_Api_Client::$request_timeout = $keep;
+        }
+        if (is_wp_error($res)) return self::fail($oid, $id, self::classify($res));
+        return ['ok' => true, 'receipt' => ['orderId' => $id, 'status' => (string) (((array) $res)['status'] ?? ''), 'at' => gmdate('c')]];
+    }
+
+    /** Trạng thái dòng hộp thư `pos.order` của đơn ở blog đang đứng ('' = không có). */
+    private static function order_row_state($order_id)
+    {
+        global $wpdb;
+        $t = $wpdb->prefix . 'tgs_pos_outbox';
+        if ($wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $t)) !== $t) return '';
+        return (string) $wpdb->get_var($wpdb->prepare("SELECT status FROM {$t} WHERE topic = 'pos.order' AND ref_id = %s", (string) $order_id));
     }
 
     /** Trường khách gửi kế toán (tên trường core.partner.upsert). */

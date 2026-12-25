@@ -18,6 +18,8 @@
  *   GET  /api/v1/partners?search=    lọc <dir>/partners.json theo mã / SĐT; control.partners = ok | e503 | e403 | e500
  *   POST /api/v1/partners/upsert     theo mã: có thì sửa (ô trống / vắng giữ giá trị cũ — như core.partner.upsert), chưa có thì thêm;
  *                                    control.upsert = ok | e503 | e403 | bad422; ghi calls: mã + tên trường gửi (không giá trị)
+ *   POST /api/v1/m/pos/orders/:id/qr/confirm  (pos:sell) control.qr[<id>] = ok | expired | cancelled | mismatch | e503 → đơn completed
+ *   POST /api/v1/m/pos/orders/:id/cancel      (pos:cancel) control.cancel[<id>] = ok | completed | e503 → đơn cancelled
  */
 // [2026-12-24 Nguyễn Văn Thủy] G6b — máy kế toán giả cho bài kiểm cầu nối shop nguồn local (đóng góp)
 $dir = getenv('G6B_STUB_DIR') ?: sys_get_temp_dir();
@@ -74,7 +76,8 @@ if ($method === 'POST' && $path === '/api/v1/auth/wp-sso') {
 
 /* ---------------- xác thực lệnh module ---------------- */
 $need = null;
-if (strpos($path, '/api/v1/m/pos/') === 0) $need = 'pos:sell';
+if (strpos($path, '/api/v1/m/pos/') === 0) $need = preg_match('#^/api/v1/m/pos/orders/[^/]+/cancel$#', $path) ? 'pos:cancel' : 'pos:sell';
+if (preg_match('#^/api/v1/m/pos/orders/([^/]+)/#', $path, $pm)) $log += ['orderId' => rawurldecode($pm[1]), 'source' => $body['source'] ?? null, 'amount' => $body['amount'] ?? null, 'reason' => $body['reason'] ?? null];
 if (strpos($path, '/api/v1/m/phieu-ban/') === 0) $need = 'phieu-ban:read';
 if ($need) {
     if (strpos($auth, 'Bearer ') !== 0) {
@@ -118,6 +121,20 @@ if ($method === 'POST' && $path === '/api/v1/m/pos/orders') {
         case 'slow': sleep((int) ($ctl['slow'] ?? 5)); $out(201, $okres);
     }
 }
+// [2026-12-25 Võ Hoàng] G8 — xác nhận QR / huỷ đơn chờ do WP gửi bù (đóng góp)
+if ($method === 'POST' && preg_match('#^/api/v1/m/pos/orders/([^/]+)/(qr/confirm|cancel)$#', $path, $m)) {
+    $id = rawurldecode($m[1]);
+    $mode = $ctl[$m[2] === 'cancel' ? 'cancel' : 'qr'][$id] ?? 'ok';
+    switch ($mode) {
+        case 'expired': $err(409, 'CONFLICT', 'Không xác nhận tay sau ngày bán', ['reason' => 'POS_QR_EXPIRED']);
+        case 'cancelled': $err(409, 'CONFLICT', 'Đơn đã huỷ', ['reason' => 'POS_ORDER_CANCELLED']);
+        case 'mismatch': $err(422, 'VALIDATION_ERROR', 'Số tiền khác phần QR', ['reason' => 'POS_PAYMENT_MISMATCH']);
+        case 'completed': $err(409, 'CONFLICT', 'Đơn đã thu tiền xong', ['reason' => 'POS_CANCEL_COMPLETED']);
+        case 'e503': $err(503, 'UNAVAILABLE', 'Bận');
+    }
+    $out(200, ['ok' => true, 'data' => ['id' => $id, 'status' => $m[2] === 'cancel' ? 'cancelled' : 'completed']]);
+}
+
 if ($method === 'GET' && $path === '/api/v1/m/phieu-ban/docs') {
     if (($ctl['docs_mode'] ?? 'ok') === 'e500') $err(500, 'INTERNAL', 'Lỗi máy chủ');
     $br = array_filter(array_map('trim', explode(',', (string) ($_GET['branchCodes'] ?? ''))));
