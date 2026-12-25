@@ -177,7 +177,12 @@ final class TGS_Acc_Ledger_Mirror
         }
 
         $now = current_time('mysql');
-        $person_id = is_array($person) ? self::upsert_person($person, $now) : null;
+        // [2026-12-25 Võ Hoàng] G8: giờ chứng từ cho bộ lọc khách (bản sửa sau thắng theo trường ở shop nguồn local) (đóng góp)
+        $doc_at = '';
+        foreach ($ledgers as $l) {
+            if (is_array($l) && !empty($l['created_at'])) { $doc_at = (string) $l['created_at']; break; }
+        }
+        $person_id = is_array($person) ? self::upsert_person($person, $now, ['at' => $doc_at, 'entity' => $entity, 'pg_id' => $pg_id]) : null;
         if (is_wp_error($person_id)) return $person_id;
 
         $ledger_t = $wpdb->prefix . 'local_ledger';
@@ -354,7 +359,11 @@ final class TGS_Acc_Ledger_Mirror
         return $linked;
     }
 
-    private static function upsert_person(array $person, $now)
+    /**
+     * [2026-12-25 Võ Hoàng] G8: khách đã có → bộ lọc `tgs_acc_mirror_person_row` ($row định ghi, $old dòng đang có, $ctx {at: giờ chứng từ,
+     * entity, pg_id}) cho tgs_pos bỏ các trường WP sửa sau / còn chờ gửi (shop nguồn local, TGS_POS_Local_Customers). Không ai gắn → như cũ.
+     */
+    private static function upsert_person(array $person, $now, array $ctx = [])
     {
         global $wpdb;
         $t = $wpdb->prefix . 'local_ledger_person';
@@ -377,6 +386,14 @@ final class TGS_Acc_Ledger_Mirror
         $row['updated_at'] = $now;
         $id = (int) $wpdb->get_var($wpdb->prepare("SELECT local_ledger_person_id FROM {$t} WHERE local_ledger_person_phone = %s AND (is_deleted = 0 OR is_deleted IS NULL) ORDER BY local_ledger_person_id LIMIT 1", $phone));
         if ($id) {
+            if (has_filter('tgs_acc_mirror_person_row')) {
+                $old = (array) $wpdb->get_row($wpdb->prepare("SELECT * FROM {$t} WHERE local_ledger_person_id = %d", $id), ARRAY_A);
+                $kept = apply_filters('tgs_acc_mirror_person_row', $row, $old, $ctx);
+                if (is_array($kept)) {
+                    $row = array_intersect_key($kept, $row);
+                    $row['local_ledger_person_phone'] = $phone;
+                }
+            }
             if ($wpdb->update($t, $row, ['local_ledger_person_id' => $id]) === false) return self::db_error('Sửa khách');
             return $id;
         }
