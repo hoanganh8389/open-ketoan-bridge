@@ -28,7 +28,10 @@ if (!defined('ABSPATH')) {
 final class TGS_Acc_Ledger_Mirror
 {
     /** order / return: máy bán; manual_sale / manual_return: phiếu kế toán lập (module phieu-ban). */
-    const ENTITIES = ['order', 'return', 'payment', 'cash_entry', 'stock_doc', 'fallback_order', 'manual_sale', 'manual_return'];
+    // [2026-12-26 Võ Hoàng] + ketoan_transfer: phiếu chuyển kho KHO01 nội bộ chi nhánh kế toán lập, chép đúng kho ở shop local (TGS_Acc_Kho_Chuyen_Local) (đóng góp)
+    const ENTITIES = ['order', 'return', 'payment', 'cash_entry', 'stock_doc', 'fallback_order', 'manual_sale', 'manual_return', 'ketoan_transfer'];
+    /** Chứng từ kế toán lập (nhóm ketoan); còn lại là chứng từ máy bán (nhóm pos). */
+    const KETOAN_ENTITIES = ['manual_sale', 'manual_return', 'ketoan_transfer'];
 
     /** Đang ghi bản sao: bộ hứng tức thời của cầu nối bỏ qua. */
     private static $mirroring = false;
@@ -63,10 +66,10 @@ final class TGS_Acc_Ledger_Mirror
         }, $entity, $pg_id);
     }
 
-    /** 'ketoan' cho phiếu kế toán lập (manual_*), 'pos' cho chứng từ máy bán. */
+    /** 'ketoan' cho phiếu kế toán lập (manual_*, ketoan_transfer), 'pos' cho chứng từ máy bán. */
     private static function group_of($entity)
     {
-        return in_array((string) $entity, ['manual_sale', 'manual_return'], true) ? 'ketoan' : 'pos';
+        return in_array((string) $entity, self::KETOAN_ENTITIES, true) ? 'ketoan' : 'pos';
     }
 
     /** Huỷ bản sao (xoá mềm mọi phiếu của chứng từ) theo bảng trạng thái. Chưa có bản sao → skipped. */

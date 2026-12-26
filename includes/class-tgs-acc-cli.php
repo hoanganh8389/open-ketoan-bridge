@@ -11,6 +11,8 @@
  *   wp tgs-acc selfcheck --shop=<id> | --all            tự kiểm cặp blog → tenant qua API (SC-1…SC-11, luật I-8)
  *                       [--confirm-tenant] [--samples=5] [--format=table|json]   thoát 0 = xanh / vàng, 1 = có đỏ
  *   wp tgs-acc bh10-sweep --shop=<id> [--date=YYYY-MM-DD]  quét phiếu BH10 / BH11 kế toán lập về sổ shop (G6b, như quét hằng đêm)
+ *   wp tgs-acc kho-transfer-pull --shop=<id> [--from=] [--to=] [--apply]  chép phiếu chuyển kho KHO01 nội bộ chi nhánh về sổ shop local đúng
+ *                       kho (nhiều kho, 26/12/2026); mặc định CHẠY THỬ (chỉ đếm), --apply mới ghi; chạy lại không ghi trùng
  *   wp tgs-acc map       --shop=<id> [--auto] [--set=<kind>:<mã bridge>=<mã tenant>]…   bảng ánh xạ mã (S001-MD3)
  *
  * Lớp chỉ đọc sổ POS (qua TGS_Acc_Pusher / TGS_Acc_Source). Không ghi sổ POS (ADR-OKT-1 I-0).
@@ -731,6 +733,62 @@ class TGS_Acc_Cli
             WP_CLI::warning('Bỏ qua: ' . $s['skipped_reason']);
         }
         $s['ok'] ? WP_CLI::success('Quét xong; con trỏ = ' . ((TGS_Acc_Pos_Local::sweep_state($blog)['cursor'] ?? '') ?: '(chưa có)')) : WP_CLI::halt(1);
+    }
+
+    // [2026-12-26 Võ Hoàng] Nhiều kho — chép phiếu chuyển kho KHO01 nội bộ chi nhánh về sổ shop local đúng kho; chép bù lịch sử (đóng góp)
+    /**
+     * Chép phiếu chuyển kho KHO01 kế toán lập TRONG chi nhánh của shop (kho bán → KKM, → kho phụ, → KTL…) về sổ WP: đầu xuất trừ kho xuất, đầu
+     * nhận cộng kho nhập (TGS_Acc_Kho_Chuyen_Local). Chỉ shop nguồn local đã nối kế toán. Phiếu giữa hai chi nhánh không chép. Không sửa dòng sổ
+     * cũ của website; chạy lại bao nhiêu lần cũng không ghi trùng (khoá pg:0c01-<id>, băm nội dung).
+     * Đọc bằng phiên thu ngân ca gần nhất của shop (vé thu hẹp về kho:transfer-read), không dùng khoá website.
+     *
+     * ## OPTIONS
+     * --shop=<id>
+     * : Shop.
+     * [--from=<YYYY-MM-DD>]
+     * : Từ ngày chứng từ (mặc định 3 ngày trước --to; xa nhất 366 ngày).
+     * [--to=<YYYY-MM-DD>]
+     * : Tới ngày chứng từ (mặc định hôm nay).
+     * [--apply]
+     * : Ghi thật. Không có cờ này: chạy thử, chỉ đếm số phiếu sẽ ghi / không đổi / xoá mềm.
+     * [--format=<format>]
+     * : table (mặc định) | json
+     *
+     * ## EXAMPLES
+     *
+     *     wp tgs-acc kho-transfer-pull --shop=12 --from=2026-12-01
+     *     wp tgs-acc kho-transfer-pull --shop=12 --from=2026-12-01 --apply
+     *
+     * @subcommand kho-transfer-pull
+     */
+    public function kho_transfer_pull($args, $assoc)
+    {
+        $blog = self::blog_arg($assoc);
+        foreach (['from', 'to'] as $k) {
+            if (isset($assoc[$k]) && !preg_match('/^\d{4}-\d{2}-\d{2}$/', (string) $assoc[$k])) {
+                WP_CLI::error("--{$k} phải dạng YYYY-MM-DD");
+            }
+        }
+        if (!class_exists('TGS_Acc_Kho_Chuyen_Local')) {
+            WP_CLI::error('Thiếu lớp chép chuyển kho (TGS_Acc_Kho_Chuyen_Local)');
+        }
+        $o = ['from' => (string) ($assoc['from'] ?? ''), 'to' => (string) ($assoc['to'] ?? ''), 'dry' => empty($assoc['apply'])];
+        $s = TGS_Acc_Site::in_blog($blog, static function () use ($blog, $o) {
+            return TGS_Acc_Kho_Chuyen_Local::pull($blog, $o);
+        });
+        if (($assoc['format'] ?? 'table') === 'json') {
+            WP_CLI::line((string) wp_json_encode($s, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
+        } else {
+            $keys = ['branch', 'from', 'to', 'fetched', 'internal', 'cross', 'applied', 'unchanged', 'removed', 'failed'];
+            WP_CLI\Utils\format_items('table', [array_intersect_key($s + array_fill_keys($keys, ''), array_flip($keys))], $keys);
+            foreach ((array) ($s['errors'] ?? []) as $e) WP_CLI::warning((string) $e);
+        }
+        if (isset($s['skipped_reason'])) {
+            WP_CLI::warning('Bỏ qua: ' . $s['skipped_reason']);
+            WP_CLI::halt(1);
+        }
+        if (!$s['ok']) WP_CLI::halt(1);
+        WP_CLI::success($s['dry'] ? 'Chạy thử xong — chưa ghi gì (thêm --apply để ghi).' : 'Đã chép.');
     }
 
     private static function blog_arg($assoc)
