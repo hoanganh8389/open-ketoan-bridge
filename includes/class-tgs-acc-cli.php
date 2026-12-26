@@ -738,7 +738,8 @@ class TGS_Acc_Cli
     // [2026-12-26 Võ Hoàng] Nhiều kho — chép phiếu chuyển kho KHO01 nội bộ chi nhánh về sổ shop local đúng kho; chép bù lịch sử (đóng góp)
     /**
      * Chép phiếu chuyển kho KHO01 kế toán lập TRONG chi nhánh của shop (kho bán → KKM, → kho phụ, → KTL…) về sổ WP: đầu xuất trừ kho xuất, đầu
-     * nhận cộng kho nhập (TGS_Acc_Kho_Chuyen_Local). Chỉ shop nguồn local đã nối kế toán. Phiếu giữa hai chi nhánh không chép. Không sửa dòng sổ
+     * nhận cộng kho nhập (TGS_Acc_Kho_Chuyen_Local). Chỉ shop nguồn local đã nối kế toán. Phiếu giữa hai chi nhánh (26/12): chỉ đầu của shop — đầu
+     * xuất khi đã duyệt xuất, đầu nhận theo SL thực nhận (đổi tổng tồn shop). Không sửa dòng sổ
      * cũ của website; chạy lại bao nhiêu lần cũng không ghi trùng (khoá pg:0c01-<id>, băm nội dung).
      * Đọc bằng phiên thu ngân ca gần nhất của shop (vé thu hẹp về kho:transfer-read), không dùng khoá website.
      *
@@ -779,7 +780,7 @@ class TGS_Acc_Cli
         if (($assoc['format'] ?? 'table') === 'json') {
             WP_CLI::line((string) wp_json_encode($s, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
         } else {
-            $keys = ['branch', 'from', 'to', 'fetched', 'internal', 'cross', 'applied', 'unchanged', 'removed', 'failed'];
+            $keys = ['branch', 'from', 'to', 'fetched', 'internal', 'cross_out', 'cross_in', 'held', 'applied', 'unchanged', 'removed', 'failed'];
             WP_CLI\Utils\format_items('table', [array_intersect_key($s + array_fill_keys($keys, ''), array_flip($keys))], $keys);
             foreach ((array) ($s['errors'] ?? []) as $e) WP_CLI::warning((string) $e);
         }

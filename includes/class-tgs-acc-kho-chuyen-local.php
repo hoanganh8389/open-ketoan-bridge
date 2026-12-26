@@ -1,6 +1,6 @@
 <?php
 /**
- * PHIẾU CHUYỂN KHO NỘI BỘ CHI NHÁNH (KHO01 kế toán lập) → SỔ WP ĐÚNG KHO, CHỈ SHOP NGUỒN `local` (chốt anh Hoàng 26/12/2026 — "ghi đúng kho khi
+ * PHIẾU CHUYỂN KHO KHO01 (kế toán lập) — NỘI BỘ CHI NHÁNH + GIỮA HAI CHI NHÁNH (26/12) → SỔ WP ĐÚNG KHO, CHỈ SHOP NGUỒN `local` (chốt anh Hoàng 26/12/2026 — "ghi đúng kho khi
  * nhập và chuyển kho"; kế hoạch tgs_pos docs/view-framework/KE-HOACH-DOC-LAP-KE-TOAN.md Q13).
  *
  * Vì sao: chi nhánh nhiều kho (kho bán, kho quà KKM, kho lỗi KTL, kho phụ). Shop `local` tính tồn ở WP theo kho của dòng sổ
@@ -8,9 +8,19 @@
  * (hộp "Chuyển sang kho quà" của máy bán, thủ kho lập ở KHO01) — WP không thấy, nên tồn quà KKM ở WP chỉ có phần trừ khi tặng (âm / 0), kho bán
  * không giảm. Lớp này chép các phiếu đó về sổ WP: đầu XUẤT (dòng loại 2, kho xuất) + đầu NHẬN (dòng loại 1, kho nhập, SL thực nhận).
  *
- *   - Chỉ phiếu CÙNG chi nhánh (fromBranchCode = toBranchCode = mã chi nhánh của shop): tổng cả shop không đổi, chỉ dời tồn giữa các kho. Shop một
- *     kho / shop `ketoan` không đổi gì (shop một kho không có phiếu nội bộ; shop `ketoan` bỏ qua). Phiếu giữa hai chi nhánh KHÔNG chép (đổi tổng tồn
- *     của shop — chờ chốt riêng, báo ở PR).
+ *   - Phiếu CÙNG chi nhánh (fromBranchCode = toBranchCode = mã chi nhánh của shop): tổng cả shop không đổi, chỉ dời tồn giữa các kho.
+ *   - [2026-12-26 Võ Hoàng] Phiếu GIỮA HAI chi nhánh (chốt anh Hoàng 26/12/2026): mỗi shop chỉ ghi ĐẦU CỦA MÌNH — shop là chi nhánh xuất ghi đầu
+ *     xuất (kho xuất) khi phiếu đã duyệt xuất (shipped / receiving / received, đúng lúc kế toán ghi chứng từ đầu xuất); shop là chi nhánh nhập ghi
+ *     đầu nhận (kho nhập) theo SL THỰC NHẬN các lần nhận. Phần đang đi đường (đã xuất, chưa nhận) không nằm ở shop nào — như tài khoản hàng đang
+ *     chuyển của kế toán. Biên bản chênh lệch "bên xuất giao thiếu / hàng quay về kho xuất" làm giảm đầu xuất (kế toán ghi lại đầu xuất); "mất /
+ *     quy trách nhiệm / hao hụt" ở kho nhận là nhận vào rồi giảm cùng ngày → ròng 0, không chép. Shop kia là `ketoan` thì tồn của nó do kế toán trả.
+ *     Đổi tổng tồn cả shop. Shop `ketoan` không đổi gì (bỏ qua).
+ *   - KHÔNG TRÙNG với chuyển kho mạng tsm (TGS_Global_Transfer): phiếu tsm lập ở website đi sang kế toán thành chứng từ "transfer" một đầu khoá
+ *     btsoft:<blog>:gt-out|gt-in:<id> (TGS_Acc_Mapper::global_transfer) — KHÔNG vào bảng stock_transfer_docs của KHO01; KHO01 chỉ lập ở kế toán
+ *     (màn KHO01, hộp chuyển sang kho quà, đề nghị điều chuyển, chuyển kho từ đơn bán). Hai nguồn rời nhau theo cách lập: tsm đếm ở bảng chuyển kho
+ *     mạng (transfer_net), KHO01 đếm ở sổ local_ledger (bản sao pg:0c01-<id>) — một lần chuyển chỉ ở một bên.
+ *   - Phiếu đang ĐIỀU CHỈNH (adjust chưa duyệt): dòng trên phiếu là bản nháp điều chỉnh, sổ kế toán vẫn giữ bản đã duyệt → giữ nguyên bản sao,
+ *     chép lại sau khi duyệt.
  *   - Đọc GET /api/v1/kho/transfers?branchCodes=&from=&to= bằng PHIÊN của thu ngân (vé TGS_POS_React_Shell thu hẹp về đúng kho:transfer-read —
  *     quyền vé đã mang cho hộp chuyển sang kho quà; TGS_Acc_Ketoan_Session). KHÔNG dùng / mở rộng khoá website.
  *   - Kho kế toán → phân kho WP qua bảng phân kho đã chép (TGS_Acc_Trade_Mapper::zone_of, như #62): mã trống = kho mặc định (kho bán) → dòng không
@@ -29,6 +39,7 @@
  * @package tgs_accounting_bridge
  */
 // [2026-12-26 Võ Hoàng] Nhiều kho — chuyển kho nội bộ chi nhánh của kế toán về sổ WP đúng kho cho shop local (đóng góp)
+// [2026-12-26 Võ Hoàng] + KHO01 giữa hai chi nhánh: mỗi shop local ghi đầu của mình (xuất khi duyệt xuất, nhận theo SL thực nhận) (đóng góp)
 
 if (!defined('ABSPATH')) {
     exit;
@@ -52,6 +63,10 @@ final class TGS_Acc_Kho_Chuyen_Local
     /** Trạng thái phiếu KHO01 đã trừ kho xuất / đã cộng kho nhập. */
     const OUT_STATUSES = ['shipped', 'receiving', 'received'];
     const IN_STATUSES = ['receiving', 'received'];
+    /** [2026-12-26 Võ Hoàng] Phiếu còn đổi được số (đang chờ nhận) — kéo lại dù ngày chứng từ đã ra ngoài cửa sổ 3 ngày (đóng góp) */
+    const OPEN_STATUSES = ['shipped', 'receiving'];
+    /** Nguyên nhân biên bản chênh lệch làm giảm ĐẦU XUẤT (kế toán: VE_KHO_XUAT). */
+    const SENDER_CAUSES = ['sender_short', 'returned'];
 
     public static function init()
     {
@@ -134,22 +149,28 @@ final class TGS_Acc_Kho_Chuyen_Local
     /* ------------------------------------------------------------------ */
 
     /**
-     * Kéo phiếu KHO01 của chi nhánh trong [from, to] rồi chép phiếu nội bộ chi nhánh về sổ WP.
+     * Kéo phiếu KHO01 của chi nhánh trong [from, to] rồi chép về sổ WP: phiếu nội bộ chi nhánh hai đầu, phiếu giữa hai chi nhánh đúng đầu của shop.
+     * Cửa sổ mở rộng về ngày của phiếu còn chờ nhận đã thấy lần trước (state.open) để bắt lần nhận / biên bản tới muộn.
      * $o: from, to (Y-m-d), user (người đổi phiên; 0 → thu ngân ca gần nhất), quick (chờ 3 giây + nghỉ 2 phút khi lỗi), dry (chỉ đếm),
      *     rows (bài kiểm: danh sách phiếu thay cho lượt gọi kế toán).
-     * @return array tóm tắt {ok, fetched, internal, cross, applied, unchanged, removed, failed, errors[], skipped_reason?}
+     * @return array tóm tắt {ok, fetched, internal, cross (= cross_out + cross_in), cross_out, cross_in, foreign, held, applied, unchanged, removed,
+     *               failed, errors[], skipped_reason?}
      */
     public static function pull($blog_id, array $o = [])
     {
         $blog = (int) $blog_id;
-        $sum = ['blog' => $blog, 'ok' => false, 'dry' => !empty($o['dry']), 'fetched' => 0, 'internal' => 0, 'cross' => 0, 'applied' => 0, 'unchanged' => 0,
-            'removed' => 0, 'failed' => 0, 'errors' => []];
+        $sum = ['blog' => $blog, 'ok' => false, 'dry' => !empty($o['dry']), 'fetched' => 0, 'internal' => 0, 'cross' => 0, 'cross_out' => 0, 'cross_in' => 0,
+            'foreign' => 0, 'held' => 0, 'applied' => 0, 'unchanged' => 0, 'removed' => 0, 'failed' => 0, 'errors' => []];
         $why = self::not_ready($blog);
         if ($why !== '') return $sum + ['skipped_reason' => $why];
         $branch = self::branch_of($blog);
         $to = preg_match('/^\d{4}-\d{2}-\d{2}$/', (string) ($o['to'] ?? '')) ? (string) $o['to'] : current_time('Y-m-d');
         $from = preg_match('/^\d{4}-\d{2}-\d{2}$/', (string) ($o['from'] ?? '')) ? (string) $o['from'] : gmdate('Y-m-d', strtotime($to . ' -' . self::QUICK_DAYS . ' days'));
         $floor = gmdate('Y-m-d', strtotime($to . ' -' . self::MAX_DAYS . ' days'));
+        // Phiếu còn chờ nhận đã thấy lần trước: kéo từ ngày của phiếu cũ nhất (lần nhận / biên bản tới sau ngày chứng từ).
+        foreach ((array) (self::state($blog)['open'] ?? []) as $d) {
+            if (is_string($d) && preg_match('/^\d{4}-\d{2}-\d{2}$/', $d) && $d < $from) $from = $d;
+        }
         if ($from < $floor) $from = $floor;
         $sum += ['branch' => $branch, 'from' => $from, 'to' => $to];
 
@@ -167,15 +188,33 @@ final class TGS_Acc_Kho_Chuyen_Local
             }
         }
         $zones = class_exists('TGS_Acc_Trade_Mapper') ? TGS_Acc_Trade_Mapper::zones($blog) : [];
+        $returning = self::returning($rows);
+        $open = [];
         foreach ($rows as $t) {
             if (!is_array($t)) continue;
             $sum['fetched']++;
-            if (strtoupper(trim((string) ($t['fromBranchCode'] ?? ''))) !== $branch || strtoupper(trim((string) ($t['toBranchCode'] ?? ''))) !== $branch) {
-                $sum['cross']++;
+            $sides = [];
+            if (strtoupper(trim((string) ($t['fromBranchCode'] ?? ''))) === $branch) $sides[] = 'out';
+            if (strtoupper(trim((string) ($t['toBranchCode'] ?? ''))) === $branch) $sides[] = 'in';
+            if (count($sides) === 2) {
+                $sum['internal']++;
+            } elseif ($sides === ['out']) {
+                $sum['cross_out']++;
+            } elseif ($sides === ['in']) {
+                $sum['cross_in']++;
+            } else {
+                $sum['foreign']++; // điều chỉnh đã đổi chi nhánh khỏi shop: bản sao cũ (nếu có) xoá mềm
+            }
+            $id = trim((string) ($t['id'] ?? ''));
+            if ($id !== '' && $sides && (in_array((string) ($t['status'] ?? ''), self::OPEN_STATUSES, true) || !empty($t['adjust']))) {
+                $open[$id] = (string) ($t['docDate'] ?? '');
+            }
+            if ($sides && !empty($t['adjust'])) {
+                $sum['held']++; // đang điều chỉnh: sổ kế toán giữ bản đã duyệt → giữ bản sao
+                $sum['unchanged']++;
                 continue;
             }
-            $sum['internal']++;
-            $r = self::apply_one($blog, $t, $zones, !empty($o['dry']));
+            $r = self::apply_one($blog, $t, $zones, !empty($o['dry']), $sides, $returning[$id] ?? []);
             if (is_wp_error($r)) {
                 $sum['failed']++;
                 $sum['errors'][] = (string) ($t['docNo'] ?? $t['id'] ?? '?') . ': ' . $r->get_error_code();
@@ -183,8 +222,37 @@ final class TGS_Acc_Kho_Chuyen_Local
             }
             $sum[$r]++;
         }
+        $sum['cross'] = $sum['cross_out'] + $sum['cross_in'];
         $sum['ok'] = $sum['failed'] === 0;
+        if (empty($o['dry'])) {
+            // Phiếu chờ cũ nằm trong cửa sổ lần này mà không còn chờ → bỏ; ngoài cửa sổ (chạy tay --to lùi, quá 366 ngày) → giữ.
+            foreach ((array) (self::state($blog)['open'] ?? []) as $oid => $d) {
+                if (!isset($open[$oid]) && is_string($d) && ($d < $from || $d > $to)) $open[(string) $oid] = $d;
+            }
+            self::save_state($blog, ['open' => array_slice($open, 0, 500, true)] + self::state($blog));
+        }
         return self::finish($blog, $sum);
+    }
+
+    /**
+     * Phiếu NHẬN MỘT LẦN kiểu cũ (NT-KHO-014, trước 19/12/2026): bên nhận nhập ĐỦ số xuất, phần thiếu đi bằng phiếu trả (returnOfId) — kế toán hiển
+     * thị số nhận = số xuất − số đang trả nhưng sổ ghi đủ. Trả [id phiếu gốc => [lineKey gốc => SL đang trả]] (phiếu trả chưa huỷ / từ chối) để cộng lại.
+     */
+    private static function returning(array $rows)
+    {
+        $out = [];
+        foreach ($rows as $t) {
+            if (!is_array($t) || trim((string) ($t['returnOfId'] ?? '')) === '' || in_array((string) ($t['status'] ?? ''), ['cancelled', 'rejected'], true)) continue;
+            foreach ((array) ($t['lines'] ?? []) as $l) {
+                if (!is_array($l)) continue;
+                $k = (string) ($l['lineKey'] ?? '');
+                $p = strrpos($k, '~');
+                if ($p === false) continue;
+                $g = substr($k, 0, $p);
+                $out[(string) $t['returnOfId']][$g] = ($out[(string) $t['returnOfId']][$g] ?? 0) + (float) ($l['qty'] ?? 0);
+            }
+        }
+        return $out;
     }
 
     /** Danh sách KHO01 của chi nhánh bằng phiên thu ngân (kho:transfer-read). @return array|WP_Error */
@@ -206,10 +274,13 @@ final class TGS_Acc_Kho_Chuyen_Local
     }
 
     /**
-     * Bản sao một phiếu nội bộ (hàm gần thuần, đọc danh mục + bảng phân kho đã truyền). @return array|null thân TGS_Acc_Ledger_Mirror::apply
-     * (null = phiếu chưa / không còn trừ kho: nháp, huỷ, từ chối). Kho trống = kho mặc định kế toán (kho bán) → dòng không ghi kho.
+     * Bản sao một phiếu (hàm gần thuần, đọc danh mục + bảng phân kho đã truyền). @return array|null thân TGS_Acc_Ledger_Mirror::apply
+     * (null = phiếu chưa / không còn trừ kho ở đầu của shop: nháp, huỷ, từ chối; đầu nhận chưa nhận). Kho trống = kho mặc định kế toán (kho bán)
+     * → dòng không ghi kho. $sides: đầu của shop (['out','in'] nội bộ; ['out'] shop xuất; ['in'] shop nhận — phiếu giữa hai chi nhánh).
+     * $returning: [lineKey => SL] phiếu trả kiểu cũ (returning()) cộng lại vào đầu nhận của phiếu nhận một lần kiểu cũ.
+     *   Đầu xuất = SL xuất − biên bản "giao thiếu / quay về kho xuất"; đầu nhận = SL thực nhận (receivedQty; đã nhận đủ mà trống = SL xuất).
      */
-    public static function to_mirror($blog, array $t, array $zones)
+    public static function to_mirror($blog, array $t, array $zones, array $sides = ['out', 'in'], array $returning = [])
     {
         $id = trim((string) ($t['id'] ?? ''));
         $status = (string) ($t['status'] ?? '');
@@ -219,13 +290,25 @@ final class TGS_Acc_Kho_Chuyen_Local
         $tz = self::zone((string) ($t['toWarehouse'] ?? ''), $zones, $no);
         $lines = array_values(array_filter((array) ($t['lines'] ?? []), static function ($l) { return is_array($l) && trim((string) ($l['sku'] ?? '')) !== ''; }));
         $cat = self::catalog(array_map(static function ($l) { return trim((string) $l['sku']); }, $lines));
-        $out = in_array($status, self::OUT_STATUSES, true);
-        $in = in_array($status, self::IN_STATUSES, true);
+        $out = in_array('out', $sides, true) && in_array($status, self::OUT_STATUSES, true);
+        $in = in_array('in', $sides, true) && in_array($status, self::IN_STATUSES, true);
+        $receipts = array_values(array_filter((array) ($t['receipts'] ?? []), 'is_array'));
+        $back = [];
+        foreach ($receipts as $rc) {
+            if ((string) ($rc['kind'] ?? '') !== 'settle') continue;
+            foreach ((array) ($rc['lines'] ?? []) as $x) {
+                if (is_array($x) && in_array((string) ($x['cause'] ?? ''), self::SENDER_CAUSES, true)) {
+                    $back[(string) ($x['lineKey'] ?? '')] = ($back[(string) ($x['lineKey'] ?? '')] ?? 0) + (float) ($x['qty'] ?? 0);
+                }
+            }
+        }
         $items = [];
         foreach ($lines as $l) {
             $sku = trim((string) $l['sku']);
-            $qty = (float) ($l['qty'] ?? 0);
-            $got = isset($l['receivedQty']) && is_numeric($l['receivedQty']) ? (float) $l['receivedQty'] : ($status === 'received' ? $qty : 0.0);
+            $key = (string) ($l['lineKey'] ?? '');
+            $qty = round((float) ($l['qty'] ?? 0) - ($back[$key] ?? 0), 4);
+            $got = isset($l['receivedQty']) && is_numeric($l['receivedQty']) ? (float) $l['receivedQty'] : ($status === 'received' ? (float) ($l['qty'] ?? 0) : 0.0);
+            if (!$receipts && $status === 'received') $got = round($got + (float) ($returning[$key] ?? 0), 4);
             if ($out && $qty > 0) $items[] = self::item('out', $sku, $qty, '2', $fz, $cat, $l);
             if ($in && $got > 0) $items[] = self::item('in', $sku, $got, '1', $tz, $cat, $l);
         }
@@ -233,8 +316,15 @@ final class TGS_Acc_Kho_Chuyen_Local
         if (!$roles) return null;
         $meta = ['source' => self::ENTITY, 'transferId' => $id, 'docNo' => $no, 'status' => $status, 'fromWarehouse' => (string) ($t['fromWarehouse'] ?? ''),
             'toWarehouse' => (string) ($t['toWarehouse'] ?? ''), 'fromZone' => $fz, 'toZone' => $tz];
+        $fb = strtoupper(trim((string) ($t['fromBranchCode'] ?? '')));
+        $tb = strtoupper(trim((string) ($t['toBranchCode'] ?? '')));
+        if ($fb !== $tb) {
+            $meta += ['fromBranchCode' => $fb, 'toBranchCode' => $tb, 'side' => implode('+', $sides)];
+        }
         $meta['hash'] = md5((string) wp_json_encode([$meta, array_map(static function ($i) { return [$i['ledger_role'], $i['local_product_sku'], $i['quantity'], $i['local_ledger_item_warehouse_zone']]; }, $items)]));
-        $note = sprintf('Chuyển kho %s từ kế toán: kho %s → kho %s', $no, (string) ($t['fromWarehouse'] ?? '') ?: '(mặc định)', (string) ($t['toWarehouse'] ?? '') ?: '(mặc định)');
+        $note = $fb !== $tb
+            ? sprintf('Chuyển kho %s từ kế toán: %s kho %s → %s kho %s', $no, $fb, (string) ($t['fromWarehouse'] ?? '') ?: '(mặc định)', $tb, (string) ($t['toWarehouse'] ?? '') ?: '(mặc định)')
+            : sprintf('Chuyển kho %s từ kế toán: kho %s → kho %s', $no, (string) ($t['fromWarehouse'] ?? '') ?: '(mặc định)', (string) ($t['toWarehouse'] ?? '') ?: '(mặc định)');
         $ledger = [];
         foreach ($roles as $role) {
             $day = $role === 'in' ? (string) ($t['receivedDate'] ?? '') : '';
@@ -255,15 +345,15 @@ final class TGS_Acc_Kho_Chuyen_Local
     }
 
     /** @return string applied | unchanged | removed — hoặc WP_Error */
-    private static function apply_one($blog, array $t, array $zones, $dry)
+    private static function apply_one($blog, array $t, array $zones, $dry, array $sides = ['out', 'in'], array $returning = [])
     {
         $pg = self::pg_id((string) ($t['id'] ?? ''));
         [$version, $hash, $deleted] = self::stored($blog, $pg);
-        $body = self::to_mirror($blog, $t, $zones);
+        $body = $sides ? self::to_mirror($blog, $t, $zones, $sides, $returning) : null;
         if ($body === null) {
             if ($version === 0 || $deleted) return 'unchanged';
             if ($dry) return 'removed';
-            // Không còn trừ kho (huỷ / từ chối / về nháp): xoá mềm bản sao, giữ dòng trạng thái để bản sau ghi đè đúng phiếu cũ.
+            // Không còn trừ kho ở đầu của shop (huỷ / từ chối / về nháp / bỏ nhận / điều chỉnh đổi chi nhánh khỏi shop): xoá mềm bản sao, giữ dòng trạng thái để bản sau ghi đè đúng phiếu cũ.
             $old = self::stored_body($blog, $pg);
             if (!$old) return 'unchanged';
             $old['version'] = $version + 1;
