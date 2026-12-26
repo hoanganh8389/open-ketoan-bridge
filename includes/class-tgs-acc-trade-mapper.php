@@ -129,7 +129,8 @@ final class TGS_Acc_Trade_Mapper
             'parent_role' => 'sale',
         ];
         $items = [];
-        foreach ($lines as $l) $items[] = self::item($l, 'export', $catalog[(string) $l['sku']], $user_id);
+        $zones = self::zones($blog_id);
+        foreach ($lines as $l) $items[] = self::item($l, 'export', $catalog[(string) $l['sku']], $user_id, '2', self::zone_of($l, $doc, $zones, $code));
 
         $phone = self::phone_of((string) ($partner['code'] ?? ''));
         $person = $phone !== ''
@@ -220,7 +221,8 @@ final class TGS_Acc_Trade_Mapper
             ];
         }
         $items = [];
-        foreach ($lines as $l) $items[] = self::item($l, 'return', $catalog[(string) $l['sku']], $user_id, '3');
+        $zones = self::zones((int) ($ctx['blog_id'] ?? get_current_blog_id()));
+        foreach ($lines as $l) $items[] = self::item($l, 'return', $catalog[(string) $l['sku']], $user_id, '3', self::zone_of($l, $doc, $zones, $code));
 
         $phone = self::phone_of((string) ($partner['code'] ?? ''));
         $person = $phone !== ''
@@ -237,8 +239,45 @@ final class TGS_Acc_Trade_Mapper
         ];
     }
 
+    /**
+     * [2026-12-26 Võ Hoàng] Nhiều kho (chốt anh Hoàng 26/12/2026): mã kho đang dùng của website (bảng phân kho {prefix}local_warehouse_zone —
+     * TGS_Acc_Warehouse_Sync chép đúng mã kho kế toán của chi nhánh). Bảng chưa có → rỗng (mọi mã coi là lạ) (đóng góp)
+     * @return array<string,string> mã viết hoa => mã như trong bảng
+     */
+    public static function zones($blog_id)
+    {
+        global $wpdb;
+        $T = $wpdb->get_blog_prefix((int) $blog_id) . 'local_warehouse_zone';
+        if (!$wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $T))) {
+            return [];
+        }
+        $out = [];
+        // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+        foreach ((array) $wpdb->get_col("SELECT zone_code FROM `{$T}` WHERE is_deleted = 0 OR is_deleted IS NULL") as $z) {
+            $z = trim((string) $z);
+            if ($z !== '') $out[strtoupper($z)] = $z;
+        }
+        return $out;
+    }
+
+    /**
+     * [2026-12-26 Võ Hoàng] Kho của một dòng phiếu bán / phiếu trả kế toán (BH10 / BH11, khuôn TradeDoc: line.warehouseCode, không có thì
+     * doc.warehouseCode — như kế toán toPosting) → mã phân kho của website, để tồn WP tách theo kho như kế toán (kho bán / KKM / KTL).
+     * Không có mã → null (kho bán, như cũ). Mã không có trong bảng phân kho của website → null + ghi nhật ký (không đoán, không tự tạo kho) (đóng góp)
+     */
+    public static function zone_of(array $l, array $doc, array $zones, $doc_no = '')
+    {
+        $code = trim((string) ($l['warehouseCode'] ?? ''));
+        if ($code === '') $code = trim((string) ($doc['warehouseCode'] ?? ''));
+        if ($code === '') return null;
+        if (isset($zones[strtoupper($code)])) return $zones[strtoupper($code)];
+        error_log(sprintf('[tgs_acc_trade_mapper] kho %s của dòng %s (phiếu %s) không có trong bảng phân kho của website — ghi không kho (kho bán)',
+            $code, (string) ($l['sku'] ?? ''), (string) $doc_no));
+        return null;
+    }
+
     /** Một dòng hàng: giá chưa thuế, chưa giảm (đơn giá kế toán); chiết khấu, thuế theo dòng; quà = giảm 100 %. Loại dòng: 2 xuất, 3 hoàn. */
-    private static function item(array $l, $role, $cat, $user_id, $item_type = '2')
+    private static function item(array $l, $role, $cat, $user_id, $item_type = '2', $zone = null)
     {
         $qty = (float) ($l['qty'] ?? 0);
         // SL theo đơn vị nhỏ nhất; ĐVT bán + tỉ lệ (unitRatio, máy bán React bán theo lốc / thùng) giữ ở cột ĐVT như dòng gốc.
@@ -275,6 +314,7 @@ final class TGS_Acc_Trade_Mapper
             'local_ledger_item_meta' => wp_json_encode($meta, JSON_UNESCAPED_UNICODE),
             'local_ledger_item_type' => (string) $item_type,
             'local_ledger_item_gift_type' => $gift ? 1 : 0,
+            'local_ledger_item_warehouse_zone' => $zone,
             'is_tracking' => (int) ($cat->global_product_is_tracking ?? 1),
             'user_id' => $user_id,
             'is_deleted' => 0,

@@ -299,6 +299,9 @@ final class TGS_Acc_Ketoan_Events
                 'taxCode' => $s['tax'] > 0 ? 'R' . str_pad((string) (int) $s['tax'], 2, '0', STR_PAD_LEFT) : 'R00', 'taxAmount' => $gift ? 0.0 : $refund - $before,
                 'isGift' => $gift,
             ];
+            // [2026-12-26 Võ Hoàng] Nhiều kho: kho kế toán của dòng trả (hàng lỗi KTL, quà KKM — returns.ts) → phân kho website qua
+            // TGS_Acc_Trade_Mapper::zone_of; không có → không kho (kho bán) như cũ (đóng góp)
+            if (is_string($l['warehouseCode'] ?? null) && trim($l['warehouseCode']) !== '') $lines[count($lines) - 1]['warehouseCode'] = trim($l['warehouseCode']);
         }
         if (!$lines) {
             return ['status' => 'skipped', 'blog_id' => $blog_id, 'reason' => 'Phiếu trả không có dòng hàng'];

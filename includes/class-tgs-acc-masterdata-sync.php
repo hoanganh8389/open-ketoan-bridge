@@ -32,7 +32,7 @@ if (!defined('ABSPATH')) {
 
 class TGS_Acc_Masterdata_Sync
 {
-    const DB_VERSION = '3'; // 2 (23/12): promotion.upcoming; channel.used / seeded / updated_by_name; history.hold_id / actor_id / actor_login. 3: bảng sale_setting
+    const DB_VERSION = '4'; // 2 (23/12): promotion.upcoming; channel.used / seeded / updated_by_name; history.hold_id / actor_id / actor_login. 3: bảng sale_setting. 4 (26/12): sale_setting.bad_warehouse / bad_issue
     const DB_OPTION = 'tgs_acc_md_db';
     const STATE = 'tgs_acc_md_state';   // option mạng: [loại => ['etag', 'at', 'stat', 'error']]
     const LOCK = 'tgs_acc_md_lock';
@@ -87,6 +87,7 @@ class TGS_Acc_Masterdata_Sync
         //   <tenant>|pos          ← GET /api/v1/m/pos/sale-settings (pos.settings.read, quyền hẹp pos:settings-read — đề xuất 23/12, chưa lên kế toán);
         //                           kế toán trả 403 / 404 (bản cũ) → lùi về GET /api/v1/m/pos/admin/settings (pos.admin.settings, quyền pos:report): hạn trả, trả khác shop, công tắc tính năng
         //   <tenant>|gift:<chi nhánh> ← GET /api/v1/m/pos/gift-warehouse?branch= (pos.gift-warehouse.get, quyền catalog:read): kho bán / kho quà (KKM)
+        //                           + kho hàng lỗi (KTL) khi kế toán trả trường mới (26/12, chưa lên kế toán thì cột bad_* để trống)
         'sale_setting' => [
             'path' => '', 'query' => [], 'table' => 'tgs_acc_md_sale_setting',
             'cols' => "tenant_ref VARCHAR(64) NOT NULL DEFAULT '',
@@ -98,7 +99,9 @@ class TGS_Acc_Masterdata_Sync
             features TEXT NULL,
             sale_warehouse VARCHAR(32) NULL,
             gift_warehouse VARCHAR(32) NULL,
-            gift_issue VARCHAR(255) NULL,",
+            gift_issue VARCHAR(255) NULL,
+            bad_warehouse VARCHAR(32) NULL,
+            bad_issue VARCHAR(255) NULL,",
         ],
     ];
 
@@ -590,7 +593,8 @@ class TGS_Acc_Masterdata_Sync
         return [
             'code' => $code, 'version' => null, 'hash' => self::hash($content), 'payload' => $content + ['keys' => $keys],
             'cols' => ['tenant_ref' => $tenant, 'scope_type' => 'tenant', 'branch_code' => '', 'setting_group' => 'pos', 'return_days' => $days,
-                'return_cross_shop' => $v['returnCrossShop'] ? 1 : 0, 'features' => wp_json_encode($feat), 'sale_warehouse' => null, 'gift_warehouse' => null, 'gift_issue' => null],
+                'return_cross_shop' => $v['returnCrossShop'] ? 1 : 0, 'features' => wp_json_encode($feat), 'sale_warehouse' => null, 'gift_warehouse' => null, 'gift_issue' => null,
+                'bad_warehouse' => null, 'bad_issue' => null],
         ];
     }
 
@@ -606,11 +610,82 @@ class TGS_Acc_Masterdata_Sync
             return self::invalid($code, $data);
         }
         $content = ['tenant' => $tenant, 'scope' => 'branch', 'branch' => $branch, 'saleWarehouse' => $sale, 'giftWarehouse' => $gift, 'issue' => $issue];
+        $bad = self::bad_warehouse_of($d, $sale);
+        if ($bad['present']) {
+            $content['badWarehouse'] = $bad['code'];
+            $content['badIssue'] = $bad['issue'];
+        }
         return [
             'code' => $code, 'version' => null, 'hash' => self::hash($content), 'payload' => $content,
             'cols' => ['tenant_ref' => $tenant, 'scope_type' => 'branch', 'branch_code' => $branch, 'setting_group' => 'gift_warehouse', 'return_days' => null,
-                'return_cross_shop' => null, 'features' => null, 'sale_warehouse' => $sale, 'gift_warehouse' => $gift, 'gift_issue' => $issue === null ? null : mb_substr($issue, 0, 255)],
+                'return_cross_shop' => null, 'features' => null, 'sale_warehouse' => $sale, 'gift_warehouse' => $gift, 'gift_issue' => $issue === null ? null : mb_substr($issue, 0, 255),
+                'bad_warehouse' => $bad['code'], 'bad_issue' => $bad['issue'] === null ? null : mb_substr($bad['issue'], 0, 255)],
         ];
+    }
+
+    /** Tên trường kho hàng lỗi (KTL) kế toán có thể trả ở /m/pos/gift-warehouse — trường mới 26/12, đọc khoan dung (tên đầu tiên có mặt). */
+    const BAD_KEYS = ['badWarehouse', 'returnBadWarehouse', 'defectWarehouse'];
+    const BAD_ISSUE_KEYS = ['badIssue', 'badWarehouseIssue', 'returnBadIssue'];
+
+    /**
+     * [2026-12-26 Võ Hoàng] Kho hàng lỗi (KTL) của chi nhánh từ phản hồi /m/pos/gift-warehouse — trường MỚI của kế toán (tuỳ chọn; mã kho hoặc
+     * null kèm lý do khi khai sai). Đọc khoan dung: KHÔNG có trường → present=false (giữ như cũ: cột trống, băm nội dung không đổi → không
+     * sinh thay đổi giả); sai khuôn / dài quá / trùng kho bán → null + lý do, KHÔNG làm hỏng cả dòng (kho bán / kho quà vẫn nhận) (đóng góp)
+     * @return array{present: bool, code: string|null, issue: string|null}
+     */
+    public static function bad_warehouse_of(array $d, $sale)
+    {
+        $key = null;
+        foreach (self::BAD_KEYS as $k) {
+            if (array_key_exists($k, $d)) {
+                $key = $k;
+                break;
+            }
+        }
+        if ($key === null) {
+            return ['present' => false, 'code' => null, 'issue' => null];
+        }
+        $issue = null;
+        foreach (self::BAD_ISSUE_KEYS as $k) {
+            if (array_key_exists($k, $d)) {
+                $issue = is_string($d[$k]) && trim($d[$k]) !== '' ? trim($d[$k]) : null;
+                break;
+            }
+        }
+        $v = $d[$key];
+        if ($v === null) {
+            return ['present' => true, 'code' => null, 'issue' => $issue];
+        }
+        if (!is_string($v) || trim($v) === '' || strlen(trim($v)) > 32) {
+            return ['present' => true, 'code' => null, 'issue' => 'Kho hàng lỗi kế toán trả sai khuôn'];
+        }
+        $v = trim($v);
+        if (is_string($sale) && strcasecmp($v, trim($sale)) === 0) {
+            return ['present' => true, 'code' => null, 'issue' => 'Kho hàng lỗi ' . $v . ' trùng kho bán'];
+        }
+        return ['present' => true, 'code' => $v, 'issue' => null];
+    }
+
+    /**
+     * Kho hàng lỗi (KTL) đã kéo của một chi nhánh (đọc cho máy bán / tgs_pos): ['code' => mã | null, 'issue' => lý do | null, 'pulled' => bool]
+     * — pulled=false khi chưa kéo được trường này (kế toán chưa có / bảng chưa nâng). Chỉ đọc bảng.
+     */
+    public static function bad_warehouse($branch, $tenant = null)
+    {
+        global $wpdb;
+        if (get_site_option(self::DB_OPTION) !== self::DB_VERSION) {
+            return ['code' => null, 'issue' => null, 'pulled' => false];
+        }
+        $T = self::table('sale_setting');
+        $sql = "SELECT bad_warehouse, bad_issue, payload FROM {$T} WHERE source = 'ketoan' AND setting_group = 'gift_warehouse' AND branch_code = %s AND is_deleted = 0";
+        $r = $tenant !== null ? $wpdb->get_row($wpdb->prepare($sql . ' AND tenant_ref = %s', (string) $branch, (string) $tenant), ARRAY_A)
+            : $wpdb->get_row($wpdb->prepare($sql . ' ORDER BY updated_at DESC LIMIT 1', (string) $branch), ARRAY_A);
+        $p = $r ? json_decode((string) $r['payload'], true) : null;
+        if (!$r || !is_array($p) || !array_key_exists('badWarehouse', $p)) {
+            return ['code' => null, 'issue' => null, 'pulled' => false];
+        }
+        $code = is_string($r['bad_warehouse']) && $r['bad_warehouse'] !== '' ? (string) $r['bad_warehouse'] : null;
+        return ['code' => $code, 'issue' => is_string($r['bad_issue']) && $r['bad_issue'] !== '' ? (string) $r['bad_issue'] : null, 'pulled' => true];
     }
 
     /**
