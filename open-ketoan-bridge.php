@@ -103,6 +103,7 @@ require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-ketoan-events.php'; /
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-ketoan-session.php'; // [2026-12-24 Nguyễn Văn Thủy] G6b — phiên kế toán từ vé thu ngân của tgs_pos đổi qua /api/v1/auth/wp-sso (khoá website không mở rộng)
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-pos-local.php'; // [2026-12-24 Nguyễn Văn Thủy] G6b — shop nguồn local của tgs_pos: đường gửi hộp thư đi, quét BH10 hằng đêm, ca kế toán khi đổi nguồn
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-promo-local.php'; // [2026-12-25 Võ Hoàng] G7 — kéo chương trình KM BH18 + hạn mức về bảng mạng của tgs_pos cho shop nguồn local (5 phút), trừ hạn mức khi quét BH10
+require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-kho-chuyen-local.php'; // [2026-12-26 Võ Hoàng] Nhiều kho — chuyển kho KHO01 nội bộ chi nhánh của kế toán về sổ WP đúng kho (shop local)
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-branch-sync.php'; // chi nhánh bên kế toán tự có khi gắn site (phân cấp / site mới)
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-supplier-sync.php'; // NCC lấy từ phần mềm kế toán (đồng bộ vào wp_global_supplier) // menu "Kế toán": nhúng phần mềm kế toán trong trang quản trị
 
@@ -138,5 +139,8 @@ register_activation_hook(__FILE__, function () {
 register_deactivation_hook(__FILE__, function () {
     foreach ([TGS_Acc_Events::CRON_HOOK, TGS_Acc_Events::STATUS_HOOK, TGS_Acc_Selfcheck::DAILY_HOOK, TGS_Acc_Install::PING_HOOK] as $hook) {
         wp_clear_scheduled_hook($hook);
+    }
+    if (class_exists('TGS_Acc_Kho_Chuyen_Local')) {
+        wp_clear_scheduled_hook(TGS_Acc_Kho_Chuyen_Local::CRON); // [2026-12-26 Võ Hoàng] lịch kéo chuyển kho nội bộ (đóng góp)
     }
 });

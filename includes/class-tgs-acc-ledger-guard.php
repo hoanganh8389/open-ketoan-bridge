@@ -32,7 +32,7 @@ if (!defined('ABSPATH')) {
 final class TGS_Acc_Ledger_Guard
 {
     const POS_ENTITIES = ['order', 'return', 'payment', 'cash_entry', 'stock_doc', 'fallback_order'];
-    const KETOAN_ENTITIES = ['manual_sale', 'manual_return'];
+    const KETOAN_ENTITIES = ['manual_sale', 'manual_return', 'ketoan_transfer']; // [2026-12-26 Võ Hoàng] + chuyển kho KHO01 nội bộ chi nhánh (đóng góp)
 
     const R_CROSS = 'cross-source';
     const R_BRANCH = 'branch-mismatch';

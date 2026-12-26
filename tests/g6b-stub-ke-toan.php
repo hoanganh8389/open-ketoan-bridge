@@ -26,6 +26,9 @@
  *   POST /api/v1/m/pos/exchanges      như trên theo control.exchanges[<id đổi>] (kiểm approvalId ở return), trả {return, order}
  *   POST /api/v1/m/pos/return-approvals  lưu <dir>/approvals.json (pending), gửi lại cùng id → yêu cầu cũ; control.approval_post = ok | e503
  *   GET  /api/v1/m/pos/return-approvals/:id  yêu cầu đã lưu, trạng thái ghi đè bởi control.approval_set[<id>] (approved | rejected); không có → 404
+ *   [2026-12-26 Võ Hoàng] Nhiều kho — phiếu chuyển kho KHO01 (kho:transfer-read, phiên):
+ *   GET  /api/v1/kho/transfers        control.transfers = [TransferView…] lọc branchCodes (đầu xuất hoặc đầu nhập) / from / to theo docDate;
+ *                                     control.transfers_mode = ok | e500 | slow (ngủ control.slow giây)
  */
 // [2026-12-24 Nguyễn Văn Thủy] G6b — máy kế toán giả cho bài kiểm cầu nối shop nguồn local (đóng góp)
 $dir = getenv('G6B_STUB_DIR') ?: sys_get_temp_dir();
@@ -85,6 +88,7 @@ $need = null;
 if (strpos($path, '/api/v1/m/pos/') === 0) $need = preg_match('#^/api/v1/m/pos/orders/[^/]+/cancel$#', $path) ? 'pos:cancel' : 'pos:sell';
 if (preg_match('#^/api/v1/m/pos/orders/([^/]+)/#', $path, $pm)) $log += ['orderId' => rawurldecode($pm[1]), 'source' => $body['source'] ?? null, 'amount' => $body['amount'] ?? null, 'reason' => $body['reason'] ?? null];
 if (strpos($path, '/api/v1/m/phieu-ban/') === 0) $need = 'phieu-ban:read';
+if (strpos($path, '/api/v1/kho/transfers') === 0) $need = 'kho:transfer-read';
 if (preg_match('#^/api/v1/m/pos/(returns|exchanges|return-approvals)(/|$)#', $path)) {
     $need = 'pos:return';
     if (is_array($body)) $log += ['approvalId' => $body['approvalId'] ?? ($body['return']['approvalId'] ?? null), 'returnId' => $body['return']['id'] ?? null,
@@ -262,5 +266,19 @@ if ($method === 'POST' && ($path === '/api/v1/m/pos/returns' || $path === '/api/
     $o = (array) ($body['order'] ?? []);
     $code = ($o['codeSource'] ?? '') === 'wp' ? strtoupper((string) ($o['reservedCode'] ?? '')) : 'RENUMBERED01';
     $out(201, ['ok' => true, 'data' => ['return' => $done[$id], 'order' => ['order' => ['id' => $o['id'] ?? '', 'code' => $code], 'nextReservedCodes' => [], 'einvoiceReview' => ['required' => false]]]]);
+}
+// [2026-12-26 Võ Hoàng] Nhiều kho — danh sách phiếu chuyển kho KHO01 của chi nhánh (đóng góp)
+if ($method === 'GET' && $path === '/api/v1/kho/transfers') {
+    $mode = $ctl['transfers_mode'] ?? 'ok';
+    if ($mode === 'e500') $err(500, 'INTERNAL', 'Lỗi máy chủ');
+    if ($mode === 'slow') sleep((int) ($ctl['slow'] ?? 5));
+    $codes = array_filter(array_map('strtoupper', array_map('trim', explode(',', (string) ($_GET['branchCodes'] ?? '')))));
+    $rows = array_values(array_filter((array) ($ctl['transfers'] ?? []), static function ($t) use ($codes) {
+        if ($codes && !in_array(strtoupper((string) ($t['fromBranchCode'] ?? '')), $codes, true) && !in_array(strtoupper((string) ($t['toBranchCode'] ?? '')), $codes, true)) return false;
+        if (!empty($_GET['from']) && (string) ($t['docDate'] ?? '') < $_GET['from']) return false;
+        if (!empty($_GET['to']) && (string) ($t['docDate'] ?? '') > $_GET['to']) return false;
+        return true;
+    }));
+    $out(200, ['ok' => true, 'data' => $rows, 'meta' => ['total' => count($rows), 'page' => 1, 'pageSize' => count($rows)]]);
 }
 $err(404, 'NOT_FOUND', 'Không có đường ' . $path);
