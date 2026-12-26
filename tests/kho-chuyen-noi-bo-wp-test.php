@@ -10,7 +10,7 @@
  *
  * Shop 4 kho KBX (bán) / KKMX (quà) / KTLX (lỗi) / KPHU (phụ). Sổ: nhập G5T-SP1 30 không kho (g5_seed_shop) + phiếu nhập mua 20 vào KBX.
  * Kiểm: đọc tồn ở máy bán kéo phiếu nội bộ (phiên thu ngân đúng kho:transfer-read, không khoá website) → đầu xuất / đầu nhận đúng kho; quà bán
- * được từ KKM; kho phụ không bán; phiếu giữa hai chi nhánh / nháp / huỷ không chép; sửa → ghi đè tại chỗ; huỷ → xoá mềm; chạy lại không trùng;
+ * được từ KKM; kho phụ không bán; phiếu giữa hai chi nhánh chỉ đầu của shop (26/12); nháp / huỷ không chép; sửa → ghi đè tại chỗ; huỷ → xoá mềm; chạy lại không trùng;
  * kế toán lỗi / chậm → màn bán không chậm (chờ ≤ 3 giây, nghỉ 2 phút); shop một kho / ketoan không đổi; chạy thử (chép bù) chỉ đếm.
  */
 // [2026-12-26 Võ Hoàng] Nhiều kho — kiểm chép chuyển kho nội bộ chi nhánh về sổ WP đúng kho (đóng góp)
@@ -29,6 +29,9 @@ if (!class_exists('TGS_Acc_Kho_Chuyen_Local') || !class_exists('TGS_Acc_Ketoan_S
     fwrite(STDERR, "Cần cầu nối có TGS_Acc_Kho_Chuyen_Local + tgs_pos có tồn chuyển kho theo kho + site $SITE.\n");
     exit(2);
 }
+// [2026-12-26 Võ Hoàng] Máy kế toán giả không chạy → mọi lượt kéo lỗi, ra 24 đạt / 16 sai giả: dừng sớm, báo rõ (đóng góp)
+$ping = wp_remote_get($STUB . '/api/v1/kho/transfers', ['timeout' => 3]);
+if (is_wp_error($ping)) { fwrite(STDERR, "Máy kế toán giả không trả lời ở $STUB — chạy tests/g6b-stub-ke-toan.php trước (xem đầu tệp).\n"); exit(2); }
 $K = 'TGS_Acc_Kho_Chuyen_Local';
 global $wpdb;
 
@@ -166,11 +169,11 @@ try {
 
     $ctl['transfers'] = [
         $tv(101, 'received', 'KBX', 'KKMX', [$ln(1, 6, 6)], $BR, $BR),        // hộp "Chuyển sang kho quà": kho bán → KKM
-        $tv(102, 'shipped', 'KBX', 'KX9', [$ln(1, 3)], $BR, 'CNKHAC'),          // sang chi nhánh khác: không chép
+        $tv(102, 'shipped', 'KBX', 'KX9', [$ln(1, 3)], $BR, 'CNKHAC'),          // sang chi nhánh khác: chỉ đầu xuất KBX 3 (26/12 — giữa hai chi nhánh)
         $tv(103, 'received', 'KBX', 'KPHU', [$ln(1, 4, 4)], $BR, $BR),        // kho bán → kho phụ
         $tv(104, 'cancelled', '', 'KKMX', [$ln(1, 2)], $BR, $BR),               // đã huỷ: không chép
         $tv(105, 'draft', 'KBX', 'KKMX', [$ln(1, 9)], $BR, $BR),                // nháp: không chép
-        $tv(106, 'received', 'X1', 'KBX', [$ln(1, 5, 5)], 'CNKHAC', $BR),       // từ chi nhánh khác vào: không chép (đổi tổng — chờ chốt)
+        $tv(106, 'received', 'X1', 'KBX', [$ln(1, 5, 5)], 'CNKHAC', $BR),       // từ chi nhánh khác vào: chỉ đầu nhận KBX 5 (26/12)
     ];
     $put();
     $n0 = count($kcalls());
@@ -183,16 +186,21 @@ try {
     check('vé đổi phiên thu hẹp về ĐÚNG kho:transfer-read (quyền vé thu ngân đã có), gắn chi nhánh, người = thu ngân đang đọc', $sess && $sess['sso']['perms'] === ['kho:transfer-read']
         && strtoupper((string) $sess['sso']['branch_code']) === $BR && (int) $sess['sso']['wp_user_id'] === $staff, $sess);
     check('tồn quà ngay trong lượt đọc đó = 6 (KKM nhận từ phiếu 101)', $g === 6.0, $g);
-    $S1 = $S0 - 6 - 4;
-    check("tồn bán = $S0 − 6 (sang KKM) − 4 (sang kho phụ) = $S1", $stock() === $S1, $stock());
+    $S1 = $S0 - 6 - 4 - 3 + 5;
+    check("tồn bán = $S0 − 6 (sang KKM) − 4 (sang kho phụ) − 3 (xuất sang chi nhánh khác) + 5 (nhận từ chi nhánh khác) = $S1", $stock() === $S1, $stock());
     $r101 = $rows_of(101);
     check('phiếu 101: đầu xuất loại 2 KBX 6 + đầu nhận loại 1 KKMX 6, phiếu loại 4, nguồn pg: (cầu nối không gửi ngược)', count($r101) === 2
         && $r101[0]['role'] === 'out' && $r101[0]['itype'] == 2 && $r101[0]['zone'] === 'KBX' && $r101[0]['quantity'] == 6
         && $r101[1]['role'] === 'in' && $r101[1]['itype'] == 1 && $r101[1]['zone'] === 'KKMX' && (int) $r101[0]['ltype'] === 4 && strpos((string) $r101[0]['src'], 'pg:0c01-') === 0, $r101);
-    check('phiếu giữa hai chi nhánh (102, 106) / huỷ (104) / nháp (105) → không chép', !$rows_of(102) && !$rows_of(104) && !$rows_of(105) && !$rows_of(106));
+    $r102 = $rows_of(102);
+    $r106 = $rows_of(106);
+    check('phiếu giữa hai chi nhánh: 102 (shop xuất) chỉ đầu xuất loại 2 KBX 3; 106 (shop nhận) chỉ đầu nhận loại 1 KBX 5', count($r102) === 1 && $r102[0]['role'] === 'out'
+        && $r102[0]['itype'] == 2 && $r102[0]['zone'] === 'KBX' && $r102[0]['quantity'] == 3 && count($r106) === 1 && $r106[0]['role'] === 'in' && $r106[0]['itype'] == 1
+        && $r106[0]['zone'] === 'KBX' && $r106[0]['quantity'] == 5, [$r102, $r106]);
+    check('huỷ (104) / nháp (105) → không chép', !$rows_of(104) && !$rows_of(105));
     $last = TGS_Acc_Site::opt($SITE, $K::STATE, [])['last'] ?? [];
-    check('tóm tắt lượt kéo: 6 phiếu, 4 nội bộ, 2 khác chi nhánh, 2 ghi, 2 không đổi (huỷ / nháp chưa có bản sao)', ($last['fetched'] ?? 0) === 6 && $last['internal'] === 4 && $last['cross'] === 2
-        && $last['applied'] === 2 && $last['unchanged'] === 2 && $last['ok'] === true, $last);
+    check('tóm tắt lượt kéo: 6 phiếu, 4 nội bộ, 2 giữa hai chi nhánh (1 xuất, 1 nhận), 4 ghi, 2 không đổi (huỷ / nháp chưa có bản sao)', ($last['fetched'] ?? 0) === 6 && $last['internal'] === 4
+        && $last['cross'] === 2 && $last['cross_out'] === 1 && $last['cross_in'] === 1 && $last['applied'] === 4 && $last['unchanged'] === 2 && $last['ok'] === true, $last);
     check('bản sao chép về KHÔNG vào hàng gửi kế toán (TGS_Acc_Source::not_mirror_sql loại pg:)', (int) $wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->prefix}local_ledger l WHERE l.local_ledger_source_id LIKE 'pg:0c01-%'"
         . TGS_Acc_Source::not_mirror_sql($wpdb->prefix . 'local_ledger', 'l')) === 0);
 
@@ -277,11 +285,11 @@ try {
     $put();
     $cnt = static function () use ($wpdb) { return (int) $wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->prefix}local_ledger WHERE local_ledger_source_id LIKE 'pg:0c01-%'"); };
     $p = $K::pull($SITE, ['user' => $staff, 'dry' => true, 'from' => gmdate('Y-m-d', strtotime('-30 days'))]);
-    check('chạy thử: đếm 2 phiếu sẽ ghi, KHÔNG ghi gì', $p['dry'] && $p['applied'] === 2 && $cnt() === 0, $p);
+    check('chạy thử: đếm 4 phiếu sẽ ghi, KHÔNG ghi gì', $p['dry'] && $p['applied'] === 4 && $cnt() === 0, $p);
     $p = $K::pull($SITE, ['user' => $staff, 'from' => gmdate('Y-m-d', strtotime('-30 days'))]);
-    check('--apply: ghi 2 phiếu (4 phiếu sổ: xuất + nhận)', $p['applied'] === 2 && $cnt() === 4, $p);
+    check('--apply: ghi 4 phiếu (6 phiếu sổ: 101 / 103 xuất + nhận, 102 xuất, 106 nhận)', $p['applied'] === 4 && $cnt() === 6, $p);
     $p = $K::pull($SITE, ['user' => $staff, 'from' => gmdate('Y-m-d', strtotime('-30 days'))]);
-    check('chạy lại: 0 ghi, vẫn 4 phiếu sổ (idempotent)', $p['applied'] === 0 && $cnt() === 4, $p);
+    check('chạy lại: 0 ghi, vẫn 6 phiếu sổ (idempotent)', $p['applied'] === 0 && $cnt() === 6, $p);
     check('lịch mỗi giờ + móc đối soát hằng đêm đã gắn', (bool) has_action('tgs_pos_local_reconcile_bh10_sweep', [$K, 'nightly']) && (bool) has_action($K::CRON, [$K, 'hourly']));
 } finally {
     $flush();
