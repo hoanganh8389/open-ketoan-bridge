@@ -407,12 +407,13 @@ $check('kế toán chưa trả trường kho lỗi → cột trống, payload kh
 $base = ['branch' => 'GT1', 'saleWarehouse' => 'KBH-GT1', 'giftWarehouse' => 'KKM-GT1', 'issue' => null];
 $check('hàm thuần: không có trường → present=false (băm nội dung như cũ)', $M::bad_warehouse_of($base, 'KBH-GT1') === ['present' => false, 'code' => null, 'issue' => null]);
 $check('hàm thuần: badWarehouse KTL-GT1 → mã', $M::bad_warehouse_of($base + ['badWarehouse' => ' KTL-GT1 '], 'KBH-GT1') === ['present' => true, 'code' => 'KTL-GT1', 'issue' => null]);
-$check('hàm thuần: null + lý do → null, giữ lý do', $M::bad_warehouse_of($base + ['badWarehouse' => null, 'badIssue' => 'Kho KTL9 không thuộc chi nhánh'], 'KBH-GT1') === ['present' => true, 'code' => null, 'issue' => 'Kho KTL9 không thuộc chi nhánh']);
-$check('hàm thuần: tên trường khác (returnBadWarehouse / badWarehouseIssue) vẫn đọc', $M::bad_warehouse_of($base + ['returnBadWarehouse' => 'KTL-GT1', 'badWarehouseIssue' => ''], 'KBH-GT1')['code'] === 'KTL-GT1');
+$check('hàm thuần: null + lý do (tên thật badWarehouseIssue) → null, giữ lý do', $M::bad_warehouse_of($base + ['badWarehouse' => null, 'badWarehouseIssue' => 'Kho KTL9 không thuộc chi nhánh'], 'KBH-GT1') === ['present' => true, 'code' => null, 'issue' => 'Kho KTL9 không thuộc chi nhánh']);
+$check('hàm thuần: tên trường khác (returnBadWarehouse / badIssue) vẫn đọc', $M::bad_warehouse_of($base + ['returnBadWarehouse' => 'KTL-GT1', 'badIssue' => ''], 'KBH-GT1')['code'] === 'KTL-GT1'
+    && $M::bad_warehouse_of($base + ['badWarehouse' => null, 'badIssue' => 'lý do cũ'], 'KBH-GT1')['issue'] === 'lý do cũ');
 $check('hàm thuần: sai khuôn (số / rỗng / quá 32 ký tự) → null + lý do', $M::bad_warehouse_of($base + ['badWarehouse' => 123], 'KBH-GT1')['code'] === null
     && $M::bad_warehouse_of($base + ['badWarehouse' => ''], 'KBH-GT1')['issue'] !== null && $M::bad_warehouse_of($base + ['badWarehouse' => str_repeat('K', 33)], 'KBH-GT1')['code'] === null);
 $check('hàm thuần: trùng kho bán → null + lý do', $M::bad_warehouse_of($base + ['badWarehouse' => 'kbh-gt1'], 'KBH-GT1')['code'] === null);
-$F['ss']['gift']['GT1'] = $base + ['badWarehouse' => 'KTL-GT1', 'badIssue' => null];
+$F['ss']['gift']['GT1'] = $base + ['badWarehouse' => 'KTL-GT1', 'badWarehouseIssue' => null, 'saleWarehouseIssue' => null];
 $r = $run(['kinds' => ['sale_setting']]);
 $g = $ss('OCHUONG|gift:GT1');
 $check('kế toán trả badWarehouse KTL-GT1 → ghi cột + payload, kho bán / kho quà giữ; bad_warehouse() = KTL-GT1 đã kéo', $g['bad_warehouse'] === 'KTL-GT1' && $g['sale_warehouse'] === 'KBH-GT1' && $g['gift_warehouse'] === 'KKM-GT1'
@@ -425,9 +426,13 @@ $run(['kinds' => ['sale_setting']]);
 $g = $ss('OCHUONG|gift:GT1');
 $check('kế toán trả kho lỗi sai khuôn → kho lỗi trống + lý do, dòng vẫn nhận (kho bán / kho quà không mất)', $g['bad_warehouse'] === null && (string) $g['bad_issue'] !== '' && $g['gift_warehouse'] === 'KKM-GT1'
     && (int) $g['is_deleted'] === 0 && $M::bad_warehouse('GT1', 'OCHUONG')['pulled'] === true, wp_json_encode($g));
-$F['ss']['gift']['GT1'] = $base + ['badWarehouse' => null, 'badIssue' => 'Chưa khai kho hàng lỗi'];
+$F['ss']['gift']['GT1'] = $base + ['badWarehouse' => null, 'badWarehouseIssue' => 'Chưa khai kho hàng lỗi', 'saleWarehouseIssue' => 'chi nhánh có 2 kho đang dùng (KBH-GT1, KTL-GT1) nhưng chưa có kho mặc định'];
 $run(['kinds' => ['sale_setting']]);
 $check('kế toán trả null + lý do → kho lỗi trống, giữ lý do', $M::bad_warehouse('GT1', 'OCHUONG') === ['code' => null, 'issue' => 'Chưa khai kho hàng lỗi', 'pulled' => true]);
+// [2026-12-26 Võ Hoàng] NT-BH-149: payload theo tên thật badWarehouseIssue; cảnh báo kho bán saleWarehouseIssue (đóng góp)
+$gp = json_decode($ss('OCHUONG|gift:GT1')['payload'], true);
+$check('payload ghi badWarehouseIssue (tên thật của kế toán), không còn badIssue', ($gp['badWarehouseIssue'] ?? null) === 'Chưa khai kho hàng lỗi' && !array_key_exists('badIssue', $gp), wp_json_encode($gp));
+$check('saleWarehouseIssue kế toán trả → sale_warehouse_issue() đọc được', strpos((string) $M::sale_warehouse_issue('GT1', 'OCHUONG'), 'chưa có kho mặc định') !== false);
 $F['ss']['gift']['GT1'] = $base;
 $run(['kinds' => ['sale_setting']]);
 $check('kế toán bỏ trường (bản cũ) → về như cũ: cột trống, chưa kéo', $M::bad_warehouse('GT1', 'OCHUONG')['pulled'] === false && $ss('OCHUONG|gift:GT1')['bad_warehouse'] === null);

@@ -613,7 +613,12 @@ class TGS_Acc_Masterdata_Sync
         $bad = self::bad_warehouse_of($d, $sale);
         if ($bad['present']) {
             $content['badWarehouse'] = $bad['code'];
-            $content['badIssue'] = $bad['issue'];
+            $content['badWarehouseIssue'] = $bad['issue'];
+        }
+        // [2026-12-26 Võ Hoàng] NT-BH-149: cảnh báo chi nhánh từ 2 kho đang dùng mà chưa có kho mặc định (tồn bán chưa lọc theo kho); có trường mới thì ghi, không có thì như cũ (đóng góp)
+        if (array_key_exists('saleWarehouseIssue', $d)) {
+            $si = $d['saleWarehouseIssue'];
+            $content['saleWarehouseIssue'] = is_string($si) && trim($si) !== '' ? mb_substr(trim($si), 0, 500) : null;
         }
         return [
             'code' => $code, 'version' => null, 'hash' => self::hash($content), 'payload' => $content,
@@ -623,9 +628,12 @@ class TGS_Acc_Masterdata_Sync
         ];
     }
 
-    /** Tên trường kho hàng lỗi (KTL) kế toán có thể trả ở /m/pos/gift-warehouse — trường mới 26/12, đọc khoan dung (tên đầu tiên có mặt). */
+    /**
+     * Tên trường kho hàng lỗi (KTL) ở /m/pos/gift-warehouse — kế toán chốt ở NT-BH-149 (26/12): badWarehouse / badWarehouseIssue (tên thật,
+     * đứng đầu); các tên khác giữ để đọc khoan dung (tên đầu tiên có mặt).
+     */
     const BAD_KEYS = ['badWarehouse', 'returnBadWarehouse', 'defectWarehouse'];
-    const BAD_ISSUE_KEYS = ['badIssue', 'badWarehouseIssue', 'returnBadIssue'];
+    const BAD_ISSUE_KEYS = ['badWarehouseIssue', 'badIssue', 'returnBadIssue'];
 
     /**
      * [2026-12-26 Võ Hoàng] Kho hàng lỗi (KTL) của chi nhánh từ phản hồi /m/pos/gift-warehouse — trường MỚI của kế toán (tuỳ chọn; mã kho hoặc
@@ -686,6 +694,25 @@ class TGS_Acc_Masterdata_Sync
         }
         $code = is_string($r['bad_warehouse']) && $r['bad_warehouse'] !== '' ? (string) $r['bad_warehouse'] : null;
         return ['code' => $code, 'issue' => is_string($r['bad_issue']) && $r['bad_issue'] !== '' ? (string) $r['bad_issue'] : null, 'pulled' => true];
+    }
+
+    /**
+     * [2026-12-26 Võ Hoàng] NT-BH-149: cảnh báo kho bán đã kéo của chi nhánh (≥ 2 kho đang dùng mà kế toán chưa tích kho mặc định → tồn bán chưa
+     * lọc theo kho). null = không cảnh báo hoặc kế toán chưa trả trường này. Chỉ đọc bảng (đóng góp)
+     */
+    public static function sale_warehouse_issue($branch, $tenant = null)
+    {
+        global $wpdb;
+        if (get_site_option(self::DB_OPTION) !== self::DB_VERSION) {
+            return null;
+        }
+        $T = self::table('sale_setting');
+        $sql = "SELECT payload FROM {$T} WHERE source = 'ketoan' AND setting_group = 'gift_warehouse' AND branch_code = %s AND is_deleted = 0";
+        $raw = $tenant !== null ? $wpdb->get_var($wpdb->prepare($sql . ' AND tenant_ref = %s', (string) $branch, (string) $tenant))
+            : $wpdb->get_var($wpdb->prepare($sql . ' ORDER BY updated_at DESC LIMIT 1', (string) $branch));
+        $p = $raw ? json_decode((string) $raw, true) : null;
+        $v = is_array($p) ? ($p['saleWarehouseIssue'] ?? null) : null;
+        return is_string($v) && $v !== '' ? $v : null;
     }
 
     /**
