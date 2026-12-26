@@ -149,7 +149,7 @@ $sell = static function ($n, array $lines, $total) {
 $sale_line = static function ($qty) { return ['lineId' => 'l1', 'productId' => 'G5T-SP1', 'sku' => 'G5T-SP1', 'unitName' => 'Hộp', 'unitQty' => $qty, 'clientUnitPrice' => 108000]; };
 $gift_line = static function ($qty) { return ['lineId' => 'q1', 'productId' => 'G5T-SP1', 'sku' => 'G5T-SP1', 'unitName' => 'Hộp', 'unitQty' => $qty, 'clientUnitPrice' => 0,
     'isGift' => true, 'giftKey' => 'tay:1', 'manualReason' => 'quà khách quen']; };
-$IDS = [101, 102, 103, 104, 105, 106];
+$IDS = [101, 102, 103, 104, 105, 106, 107];
 $left = -1;
 
 try {
@@ -256,12 +256,44 @@ try {
     $put();
     $unthrottle();
 
-    // Shop một kho: máy bán không mời kéo; ketoan: không kéo.
+    // [2026-12-26 Võ Hoàng] Shop một kho: tgs_pos có is_local_shop (đề xuất 26/12) → máy bán cũng mời kéo — phiếu giữa hai chi nhánh thấy ngay lần đọc
+    // tồn, kế toán lỗi / treo vẫn không chậm; tgs_pos cũ → không mời (như trước). ketoan: không kéo (đóng góp)
     $settings('KBX', null, null);
     $zones(['KBX']);
+    $ONE = method_exists('TGS_POS_Doc_Lap_Rest', 'is_local_shop');
+    // Máy kế toán giả chạy một luồng: chờ nó ngủ xong ca "treo 8 giây" ở trên rồi mới đo (không phải chờ của máy bán).
+    $idle = static function () use ($STUB) { wp_remote_get($STUB . '/rang-khong', ['timeout' => 15]); };
+    $idle();
+    $unthrottle();
+    $before = $stock();
+    $ctl['transfers'][] = $tv(107, 'received', 'X2', '', [$ln(1, 7, 7)], 'CNKHAC', $BR);
+    $put();
     $n3 = count($kcalls());
     [$st, $v] = $read('gift');
-    check('shop local một kho: đọc tồn không gọi kế toán; tồn cộng cả shop (chuyển kho nội bộ bù trừ = 0)', $st === 200 && count($kcalls()) === $n3 && $v === $stock(), [$st, $v]);
+    if ($ONE) {
+        check('shop local một kho: đọc tồn mời kéo đúng một lần; phiếu 107 từ chi nhánh khác (nhận 7) vào ngay lượt đọc đó: ' . $before . ' + 7', $st === 200
+            && count($kcalls()) === $n3 + 1 && $v === $before + 7.0 && $v === $stock(), [$st, $v, $before, TGS_Acc_Site::opt($SITE, $K::STATE, [])['last'] ?? null]);
+        $ctl['transfers_mode'] = 'e500';
+        $put();
+        $unthrottle();
+        [$st, $v2, $dt] = $read();
+        check('shop một kho, kế toán 500 → đọc tồn vẫn 200, số đang có, ≤ 5 giây, nghỉ 2 phút', $st === 200 && $v2 === $v && $dt < 5.0
+            && (int) (TGS_Acc_Site::opt($SITE, $K::STATE, [])['fail_until'] ?? 0) > time() + 60, [$st, $v2, round($dt, 2)]);
+        $ctl['transfers_mode'] = 'slow';
+        $ctl['slow'] = 8;
+        $put();
+        $unthrottle();
+        [$st, , $dt] = $read();
+        check('shop một kho, kế toán treo 8 giây → đọc tồn ≤ 5 giây (chờ tối đa 3 giây), 200', $st === 200 && $dt < 5.0, [$st, round($dt, 2)]);
+        $ctl['transfers_mode'] = 'ok';
+        $idle();
+    } else {
+        check('shop local một kho (tgs_pos cũ): đọc tồn không gọi kế toán; tồn cộng cả shop', $st === 200 && count($kcalls()) === $n3 && $v === $stock(), [$st, $v]);
+    }
+    array_pop($ctl['transfers']);
+    $put();
+    $unthrottle();
+    $n3 = count($kcalls());
     $settings('KBX', 'KKMX', 'KTLX');
     $zones(['KBX', 'KKMX', 'KTLX', 'KPHU']);
     g5_mode($SITE, 'ketoan');
