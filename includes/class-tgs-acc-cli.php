@@ -10,6 +10,9 @@
  *   wp tgs-acc resume    --shop=<id> [--now]            bỏ tạm dừng; --now: gửi bù hàng chờ ngay (không chờ cron)
  *   wp tgs-acc selfcheck --shop=<id> | --all            tự kiểm cặp blog → tenant qua API (SC-1…SC-11, luật I-8)
  *                       [--confirm-tenant] [--samples=5] [--format=table|json]   thoát 0 = xanh / vàng, 1 = có đỏ
+ *   wp tgs-acc bh10-sweep --shop=<id> [--date=YYYY-MM-DD]  quét phiếu BH10 / BH11 kế toán lập về sổ shop (G6b, như quét hằng đêm)
+ *   wp tgs-acc kho-transfer-pull --shop=<id> [--from=] [--to=] [--apply]  chép phiếu chuyển kho KHO01 nội bộ chi nhánh về sổ shop local đúng
+ *                       kho (nhiều kho, 26/12/2026); mặc định CHẠY THỬ (chỉ đếm), --apply mới ghi; chạy lại không ghi trùng
  *   wp tgs-acc map       --shop=<id> [--auto] [--set=<kind>:<mã bridge>=<mã tenant>]…   bảng ánh xạ mã (S001-MD3)
  *
  * Lớp chỉ đọc sổ POS (qua TGS_Acc_Pusher / TGS_Acc_Source). Không ghi sổ POS (ADR-OKT-1 I-0).
@@ -555,6 +558,238 @@ class TGS_Acc_Cli
             is_wp_error($s) ? WP_CLI::error($s->get_error_message()) : WP_CLI::log('  nguồn danh mục = ketoan');
         }
         WP_CLI::success("Shop #{$blog}: đối chứng lệch 0 (hash {$r['hash']})" . (empty($assoc['set']) ? '. Đặt nguồn ở màn Nguồn danh mục.' : ''));
+    }
+
+    // [2026-12-23 Nguyễn Văn Thủy] G4b — kéo dữ liệu chủ bán hàng (định nghĩa KM, hạn mức, kênh, hình thức TT) (đóng góp)
+    /**
+     * Kéo định nghĩa KM BH18, hạn mức, kênh bán, hình thức thanh toán, cài đặt bán hàng BH17 về bảng WP (tgs_acc_md_*). Tự chạy theo lịch kéo danh mục (5 phút) khi ô "Kéo định nghĩa KM" bật và kéo danh mục đang bật.
+     *
+     * [--dry]
+     * : Chỉ đếm, không ghi.
+     *
+     * [--full]
+     * : Bỏ qua etag (đọc lại toàn bộ chính sách).
+     *
+     * [--kinds=<danh-sach>]
+     * : promotion,quota,channel,payment_method,sale_setting (mặc định tất cả).
+     */
+    public function masterdata($args, $assoc)
+    {
+        $o = ['dry' => !empty($assoc['dry']), 'full' => !empty($assoc['full'])];
+        if (!empty($assoc['kinds'])) {
+            $o['kinds'] = array_map('trim', explode(',', (string) $assoc['kinds']));
+        }
+        $r = (new TGS_Acc_Masterdata_Sync())->run($o);
+        if (is_wp_error($r)) {
+            WP_CLI::error($r->get_error_message());
+        }
+        $rows = [];
+        foreach ($r as $kind => $s) {
+            $rows[] = ['loai' => $kind, 'them' => $s['insert'], 'doi' => $s['update'], 'xoa' => $s['delete'], 'giong' => $s['same'], 'cho_duyet' => $s['held'], 'ghi_chu' => ($s['skipped'] ?? '') . ($s['error'] ?? '') . (!empty($s['partial']) ? ' lỗi một phần: ' . implode(', ', array_map(static function ($k, $v) { return "{$k}={$v}"; }, array_keys($s['partial']), $s['partial'])) : '')];
+        }
+        WP_CLI::line(($o['dry'] ? 'THỬ (không ghi) — ' : '') . 'Kéo dữ liệu chủ: ' . (TGS_Acc_Masterdata_Sync::enabled() ? 'lịch BẬT' : 'lịch TẮT'));
+        WP_CLI\Utils\format_items('table', $rows, ['loai', 'them', 'doi', 'xoa', 'giong', 'cho_duyet', 'ghi_chu']);
+    }
+
+    // [2026-12-23 Nguyễn Văn Thủy] G4a — đếm lệch thuế WP ↔ kế toán, chỉ đọc (đóng góp)
+    /**
+     * Đếm lệch thuế suất bảng mạng ↔ kế toán (CHỈ ĐỌC, không ghi gì). Điều kiện bật SYNC_TAX: diff = 0.
+     *
+     * [--format=<format>]
+     * : table (mặc định) | json
+     *
+     * ## EXAMPLES
+     *
+     *     wp tgs-acc tax-diff
+     *
+     * @subcommand tax-diff
+     */
+    public function tax_diff($args, $assoc)
+    {
+        $r = TGS_Acc_Catalog_Sync::tax_diff();
+        if (is_wp_error($r)) {
+            WP_CLI::error($r->get_error_message());
+        }
+        if (($assoc['format'] ?? 'table') === 'json') {
+            WP_CLI::line(wp_json_encode($r, JSON_UNESCAPED_UNICODE));
+            return;
+        }
+        WP_CLI::line("So được {$r['total']} mã: khớp {$r['same']}, LỆCH {$r['diff']} · chỉ có ở kế toán {$r['erpOnly']} · chỉ có ở WP {$r['wpOnly']}");
+        foreach ($r['buckets'] as $k => $n) {
+            WP_CLI::line("  {$k}: {$n}");
+        }
+        foreach (array_slice($r['pairs'], 0, 15, true) as $k => $n) {
+            WP_CLI::line("  WP {$k} kế toán: {$n}");
+        }
+        if ($r['samples']) {
+            WP_CLI\Utils\format_items('table', $r['samples'], ['sku', 'wp', 'ketoan']);
+        }
+    }
+
+    // [2026-12-23 Nguyễn Văn Thủy] G4a — hàng chờ duyệt dữ liệu chủ kéo từ kế toán (đóng góp)
+    /**
+     * Hàng chờ duyệt dữ liệu chủ kéo từ kế toán (G4a).
+     *
+     * ## OPTIONS
+     *
+     * <action>
+     * : list | approve | ignore
+     *
+     * [<id>]
+     * : Mã dòng chờ (approve / ignore).
+     *
+     * [--status=<status>]
+     * : list: pending (mặc định) | approved | ignored | superseded | logged | all
+     *
+     * [--limit=<n>]
+     * : list: số dòng (mặc định 50).
+     *
+     * [--format=<format>]
+     * : table (mặc định) | json
+     *
+     * ## EXAMPLES
+     *
+     *     wp tgs-acc hold list
+     *     wp tgs-acc hold approve 12
+     *     wp tgs-acc hold ignore 13
+     */
+    public function hold($args, $assoc)
+    {
+        $action = (string) ($args[0] ?? 'list');
+        if ($action === 'list') {
+            $status = (string) ($assoc['status'] ?? TGS_Acc_Master_Gate::ST_PENDING);
+            $rows = TGS_Acc_Master_Gate::rows($status === 'all' ? '' : $status, (int) ($assoc['limit'] ?? 50));
+            if (($assoc['format'] ?? 'table') === 'json') {
+                WP_CLI::line(wp_json_encode($rows, JSON_UNESCAPED_UNICODE));
+                return;
+            }
+            $view = array_map(static function ($r) {
+                return ['id' => $r['id'], 'sku' => $r['sku'], 'field' => $r['field'], 'rule' => $r['rule'], 'status' => $r['status'],
+                    'duyet' => $r['approvable'] ? 'được' : 'không', 'cu' => wp_json_encode($r['old_value'], JSON_UNESCAPED_UNICODE),
+                    'moi' => wp_json_encode($r['new_value'], JSON_UNESCAPED_UNICODE), 'lan' => $r['seen_count'], 'luc' => $r['last_seen_at']];
+            }, $rows);
+            WP_CLI::line('Cổng: ' . (TGS_Acc_Master_Gate::strict() ? 'BẬT (chặn + hàng chờ)' : 'TẮT — chỉ ghi nhật ký (TGS_ACC_STRICT_MASTER)') . ' · đang chờ: ' . TGS_Acc_Master_Gate::count_pending());
+            WP_CLI\Utils\format_items('table', $view, ['id', 'sku', 'field', 'rule', 'status', 'duyet', 'cu', 'moi', 'lan', 'luc']);
+            return;
+        }
+        if (!in_array($action, ['approve', 'ignore'], true) || empty($args[1])) {
+            WP_CLI::error('Dùng: wp tgs-acc hold list | approve <id> | ignore <id>');
+        }
+        $r = $action === 'approve' ? TGS_Acc_Master_Gate::approve((int) $args[1], get_current_user_id()) : TGS_Acc_Master_Gate::ignore((int) $args[1], get_current_user_id());
+        if (is_wp_error($r)) {
+            WP_CLI::error($r->get_error_message());
+        }
+        WP_CLI::success("Dòng {$r['id']}: {$r['status']}");
+    }
+
+    // [2026-12-24 Nguyễn Văn Thủy] G6b — quét BH10 / BH11 kế toán lập về sổ shop bằng tay (cùng đường quét hằng đêm) (đóng góp)
+    /**
+     * Quét phiếu bán (BH10) / phiếu trả (BH11) kế toán đã ghi sổ cho chi nhánh của shop về bản sao local_ledger — cùng đường quét hằng đêm
+     * (TGS_Acc_Pos_Local::bh10_sweep: cần phieu-ban:read, hộp nhận, luật G2). Gửi lại bao nhiêu lần cũng không ghi trùng.
+     * Đọc bằng vé quét của tài khoản kỹ thuật theo shop (tgs_pos, chỉ phieu-ban:read, gắn chi nhánh). Shop chưa bật tài khoản quét
+     * (wp tgs-pos sweep-account enable --shop=<id>) → lệnh báo và thoát mã 1 (con trỏ không tiến).
+     *
+     * ## OPTIONS
+     * --shop=<id>
+     * : Shop.
+     * [--date=<YYYY-MM-DD>]
+     * : Ngày đối soát (mặc định hôm nay theo giờ site). Quét từ con trỏ lần trước lùi số ngày cửa sổ G2 tới ngày này.
+     * [--format=<format>]
+     * : table (mặc định) | json
+     *
+     * ## EXAMPLES
+     *
+     *     wp tgs-acc bh10-sweep --shop=12 --date=2026-12-23
+     *
+     * @subcommand bh10-sweep
+     */
+    public function bh10_sweep($args, $assoc)
+    {
+        $blog = self::blog_arg($assoc);
+        $date = (string) ($assoc['date'] ?? '');
+        if ($date !== '' && !preg_match('/^\d{4}-\d{2}-\d{2}$/', $date)) {
+            WP_CLI::error('--date phải dạng YYYY-MM-DD');
+        }
+        if (!class_exists('TGS_Acc_Pos_Local')) {
+            WP_CLI::error('Thiếu lớp quét BH10 (TGS_Acc_Pos_Local)');
+        }
+        $s = TGS_Acc_Site::in_blog($blog, static function () use ($blog, $date) {
+            return TGS_Acc_Pos_Local::bh10_sweep($blog, $date);
+        });
+        if (is_wp_error($s)) {
+            WP_CLI::error($s->get_error_message());
+        }
+        if (($assoc['format'] ?? 'table') === 'json') {
+            WP_CLI::line((string) wp_json_encode($s, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
+        } else {
+            $keys = ['date', 'from', 'to', 'branch', 'fetched', 'present', 'applied', 'returns', 'cancelled', 'held', 'refused', 'skipped', 'failed'];
+            WP_CLI\Utils\format_items('table', [array_intersect_key($s + array_fill_keys($keys, ''), array_flip($keys))], $keys);
+            foreach ((array) ($s['errors'] ?? []) as $e) WP_CLI::warning((string) $e);
+        }
+        if (!empty($s['hint'])) {
+            WP_CLI::warning((string) $s['hint']);
+        }
+        if (isset($s['skipped_reason'])) {
+            WP_CLI::warning('Bỏ qua: ' . $s['skipped_reason']);
+        }
+        $s['ok'] ? WP_CLI::success('Quét xong; con trỏ = ' . ((TGS_Acc_Pos_Local::sweep_state($blog)['cursor'] ?? '') ?: '(chưa có)')) : WP_CLI::halt(1);
+    }
+
+    // [2026-12-26 Võ Hoàng] Nhiều kho — chép phiếu chuyển kho KHO01 nội bộ chi nhánh về sổ shop local đúng kho; chép bù lịch sử (đóng góp)
+    /**
+     * Chép phiếu chuyển kho KHO01 kế toán lập TRONG chi nhánh của shop (kho bán → KKM, → kho phụ, → KTL…) về sổ WP: đầu xuất trừ kho xuất, đầu
+     * nhận cộng kho nhập (TGS_Acc_Kho_Chuyen_Local). Chỉ shop nguồn local đã nối kế toán. Phiếu giữa hai chi nhánh (26/12): chỉ đầu của shop — đầu
+     * xuất khi đã duyệt xuất, đầu nhận theo SL thực nhận (đổi tổng tồn shop). Không sửa dòng sổ
+     * cũ của website; chạy lại bao nhiêu lần cũng không ghi trùng (khoá pg:0c01-<id>, băm nội dung).
+     * Đọc bằng phiên thu ngân ca gần nhất của shop (vé thu hẹp về kho:transfer-read), không dùng khoá website.
+     *
+     * ## OPTIONS
+     * --shop=<id>
+     * : Shop.
+     * [--from=<YYYY-MM-DD>]
+     * : Từ ngày chứng từ (mặc định 3 ngày trước --to; xa nhất 366 ngày).
+     * [--to=<YYYY-MM-DD>]
+     * : Tới ngày chứng từ (mặc định hôm nay).
+     * [--apply]
+     * : Ghi thật. Không có cờ này: chạy thử, chỉ đếm số phiếu sẽ ghi / không đổi / xoá mềm.
+     * [--format=<format>]
+     * : table (mặc định) | json
+     *
+     * ## EXAMPLES
+     *
+     *     wp tgs-acc kho-transfer-pull --shop=12 --from=2026-12-01
+     *     wp tgs-acc kho-transfer-pull --shop=12 --from=2026-12-01 --apply
+     *
+     * @subcommand kho-transfer-pull
+     */
+    public function kho_transfer_pull($args, $assoc)
+    {
+        $blog = self::blog_arg($assoc);
+        foreach (['from', 'to'] as $k) {
+            if (isset($assoc[$k]) && !preg_match('/^\d{4}-\d{2}-\d{2}$/', (string) $assoc[$k])) {
+                WP_CLI::error("--{$k} phải dạng YYYY-MM-DD");
+            }
+        }
+        if (!class_exists('TGS_Acc_Kho_Chuyen_Local')) {
+            WP_CLI::error('Thiếu lớp chép chuyển kho (TGS_Acc_Kho_Chuyen_Local)');
+        }
+        $o = ['from' => (string) ($assoc['from'] ?? ''), 'to' => (string) ($assoc['to'] ?? ''), 'dry' => empty($assoc['apply'])];
+        $s = TGS_Acc_Site::in_blog($blog, static function () use ($blog, $o) {
+            return TGS_Acc_Kho_Chuyen_Local::pull($blog, $o);
+        });
+        if (($assoc['format'] ?? 'table') === 'json') {
+            WP_CLI::line((string) wp_json_encode($s, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
+        } else {
+            $keys = ['branch', 'from', 'to', 'fetched', 'internal', 'cross_out', 'cross_in', 'held', 'applied', 'unchanged', 'removed', 'failed'];
+            WP_CLI\Utils\format_items('table', [array_intersect_key($s + array_fill_keys($keys, ''), array_flip($keys))], $keys);
+            foreach ((array) ($s['errors'] ?? []) as $e) WP_CLI::warning((string) $e);
+        }
+        if (isset($s['skipped_reason'])) {
+            WP_CLI::warning('Bỏ qua: ' . $s['skipped_reason']);
+            WP_CLI::halt(1);
+        }
+        if (!$s['ok']) WP_CLI::halt(1);
+        WP_CLI::success($s['dry'] ? 'Chạy thử xong — chưa ghi gì (thêm --apply để ghi).' : 'Đã chép.');
     }
 
     private static function blog_arg($assoc)

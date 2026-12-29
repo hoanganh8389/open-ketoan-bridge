@@ -49,6 +49,7 @@ $tacc_status = ['live' => ['Đang chạy', 'ok'], 'planned' => ['Dự kiến', '
         <button type="button" data-tab="topology">Sơ đồ kết nối</button><!-- [2026-11-23 12:40 PM Johnny Chu - Chu Hoàng Anh] OKT-SET-3 -->
         <button type="button" data-tab="blogkeys">Khoá theo shop</button><!-- [2026-11-25 10:05 AM Johnny Chu - Chu Hoàng Anh] B001-C4 -->
         <button type="button" data-tab="settings">Cài đặt</button>
+        <?php if (class_exists('TGS_Acc_Master_Gate') && TGS_Acc_Master_Gate::can_decide()) : ?><button type="button" data-tab="gate">Cổng kiểm dữ liệu chủ</button><!-- [2026-12-23 Nguyễn Văn Thủy] G4a --><?php endif; ?>
     </nav>
 
     <!-- TỔNG QUAN -->
@@ -270,6 +271,32 @@ $tacc_status = ['live' => ['Đang chạy', 'ok'], 'planned' => ['Dự kiến', '
             <div class="tacc-tablewrap"><table class="tacc-table" id="taccBkTable"><tbody><tr><td class="tacc-muted">Đang tải…</td></tr></tbody></table></div>
         </div>
     </section>
+
+    <?php if (class_exists('TGS_Acc_Master_Gate') && TGS_Acc_Master_Gate::can_decide()) : ?>
+    <!-- CỔNG KIỂM DỮ LIỆU CHỦ ([2026-12-23 Nguyễn Văn Thủy] G4a — ngưỡng + hàng chờ duyệt; chỉ quản trị mạng; JS: assets/cong-kiem.js) -->
+    <section class="tacc-panel" data-panel="gate" hidden>
+        <div class="tacc-card">
+            <div class="tacc-card__title">Ngưỡng cổng kiểm</div>
+            <div class="tacc-muted">Giá / thuế / ĐVT / trạng thái bán kéo từ phần mềm kế toán đi qua cổng này trước khi ghi vào bảng mạng. Giá trị bất thường: giữ bản cũ, vào hàng chờ bên dưới. Ngưỡng chỉ đặt ở đây (không đặt ở phần mềm kế toán): cổng dùng để chống chính dữ liệu kế toán sai hoặc bị chiếm quyền, nên kế toán không được nới ngưỡng. Đổi ngưỡng có hiệu lực từ lượt kéo kế, mỗi lần đổi được ghi nhật ký.</div>
+            <div class="tacc-grid" id="taccGateForm"><span class="tacc-muted">Đang tải…</span></div>
+            <div class="tacc-actions">
+                <button type="button" class="tacc-btn" id="taccGateSave">Lưu ngưỡng</button>
+                <span class="tacc-muted" id="taccGateNote"></span>
+            </div>
+            <details><summary>Nhật ký đổi ngưỡng</summary><div class="tacc-tablewrap"><table class="tacc-table" id="taccGateLog"><tbody></tbody></table></div></details>
+        </div>
+        <div class="tacc-card">
+            <div class="tacc-card__title">Hàng chờ duyệt <span class="tacc-pill" id="taccHoldCount"></span></div>
+            <div class="tacc-muted">Duyệt = ghi giá trị kế toán gửi vào bảng mạng. Bỏ qua = giữ bản cũ, kế toán gửi lại đúng giá trị đó vẫn không ghi. Dòng "dữ liệu hỏng" (giá âm / quá 10 tỷ / số lẻ, thuế ngoài 0-5-8-10, ĐVT rỗng) không duyệt được: sửa ở phần mềm kế toán rồi kéo lại.</div>
+            <div class="tacc-actions">
+                <select id="taccHoldStatus"><option value="pending">Đang chờ</option><option value="approved">Đã duyệt</option><option value="ignored">Đã bỏ qua</option><option value="superseded">Bị thay</option><option value="logged">Chỉ ghi nhật ký</option><option value="">Tất cả</option></select>
+                <button type="button" class="tacc-btn ghost" id="taccHoldReload">Tải lại</button>
+                <span class="tacc-muted" id="taccHoldNote"></span>
+            </div>
+            <div class="tacc-tablewrap"><table class="tacc-table" id="taccHoldTable"><tbody></tbody></table></div>
+        </div>
+    </section>
+    <?php endif; ?>
 
     <!-- CÀI ĐẶT -->
     <section class="tacc-panel" data-panel="settings" hidden>
