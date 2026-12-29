@@ -71,6 +71,8 @@ require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-lists.php';
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-admin.php';
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-gate.php';
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-events.php';
+require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-attendance.php'; // [2026-12-24 11:40 AM khanhtd] PHASE-044 B12 — lượt chấm công → nhân sự open-ketoan (đóng góp)
+require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-staff-accounts.php'; // [2026-12-24 02:00 PM khanhtd] PHASE-044 B12 §9.4b — tài khoản nhân viên từ hồ sơ nhân sự, bắt đổi mật khẩu lần đầu (đóng góp)
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-code-map.php'; // [2026-11-22 01:10 PM Johnny Chu - Chu Hoàng Anh] S001-MD3 — dịch mã theo bảng ánh xạ của blog (open-pos-backend {p}tgs_okt_map)
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-selfcheck.php';
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-connection.php'; // [2026-11-25 08:20 AM Johnny Chu - Chu Hoàng Anh] SW2-1 / B001-C6 — câu hỏi kết nối theo blog (bốn điều kiện, đệm 60 giây)
@@ -100,6 +102,8 @@ TGS_Acc_Catalog_Sync::init();
 TGS_Acc_Gate::init();
 // Gửi tức thời theo sự kiện: hứng mọi lần ghi phiếu, ghi JSONL theo ngày, gửi ERP cuối request, cron gửi lại khi lỗi.
 TGS_Acc_Events::init();
+TGS_Acc_Attendance::init();
+TGS_Acc_Staff_Accounts::init();
 
 // Tạo/nâng cấp bảng nhật ký gửi khi cần (rẻ: chỉ so một option).
 add_action('admin_init', ['TGS_Acc_Push_Log', 'maybe_install']);
