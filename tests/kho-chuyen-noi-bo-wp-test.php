@@ -179,7 +179,8 @@ try {
     $n0 = count($kcalls());
     [$st, $g, $dt] = $read('gift');
     $kc = array_slice($kcalls(), $n0);
-    $ss = $ssos();
+    // [2026-12-30 Võ Hoàng] NT-BH-150: cùng lượt đọc, bộ kéo chứng từ kho (TGS_Acc_Kho_Phieu_Local) đổi phiên riêng (mua-hang:stock-ledger-read) — bỏ phiên đó, xét phiên của KHO01 (đóng góp)
+    $ss = array_values(array_filter($ssos(), static function ($c) { return ($c['sso']['perms'] ?? null) !== ['mua-hang:stock-ledger-read']; }));
     $sess = $ss ? end($ss) : null;
     check('máy bán đọc tồn quà → cầu nối kéo KHO01 của chi nhánh một lần, bằng PHIÊN (Bearer, không khoá website), branchCodes = chi nhánh shop', $st === 200 && count($kc) === 1
         && $kc[0]['auth'] === 'bearer' && strtoupper((string) ($kc[0]['q']['branchCodes'] ?? '')) === $BR && !empty($kc[0]['q']['from']) && !empty($kc[0]['q']['to']), [$st, $kc]);
