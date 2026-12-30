@@ -722,7 +722,7 @@ class TGS_Acc_Cli
         if (($assoc['format'] ?? 'table') === 'json') {
             WP_CLI::line((string) wp_json_encode($s, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
         } else {
-            $keys = ['date', 'from', 'to', 'branch', 'fetched', 'present', 'applied', 'returns', 'cancelled', 'held', 'refused', 'skipped', 'failed'];
+            $keys = ['date', 'from', 'to', 'branch', 'fetched', 'present', 'applied', 'returns', 'cancelled', 'held', 'oversold', 'refused', 'skipped', 'failed'];
             WP_CLI\Utils\format_items('table', [array_intersect_key($s + array_fill_keys($keys, ''), array_flip($keys))], $keys);
             foreach ((array) ($s['errors'] ?? []) as $e) WP_CLI::warning((string) $e);
         }

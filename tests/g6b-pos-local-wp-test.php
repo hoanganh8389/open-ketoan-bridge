@@ -348,6 +348,23 @@ try {
     TGS_POS_Local_Reconcile::run($today);
     check('đối soát hằng đêm của tgs_pos bắn móc → cầu nối quét (lưu kết quả ngày, phiếu 10 về)', ($L::sweep_state($SITE)['last']['date'] ?? '') === $today && count($calls()) > $n
         && TGS_Acc_Ledger_Mirror::ledger_id_of($SITE, $bid(10), 'sale') > 0);
+    // [2026-12-31 Võ Hoàng] G6b — UAT 6.4: phiếu BH10 bán quá tồn website vẫn ghi, gắn cờ + hàng chờ xem; quét lại không thêm (đóng góp)
+    if (class_exists('TGS_Acc_Bh10_Oversold')) {
+        $sp2 = (float) (TGS_POS_Doc_Lap_Rest::stock_rows(['G5T-SP2'], $SITE, 'sale')[0]['available'] ?? 0);
+        $over = $bdoc(11, $today, 22000);
+        $over['lines'][0] = ['sku' => 'G5T-SP2', 'qty' => $sp2 + 7] + $over['lines'][0];
+        $ctl['docs'][] = $over;
+        $put();
+        $s = $L::bh10_sweep($SITE, $today);
+        $rq = $wpdb->get_results($wpdb->prepare("SELECT sku, qty_sold + 0 AS sold, qty_available + 0 AS avail, status FROM {$wpdb->prefix}tgs_pos_stock_review WHERE pg_id = %s", $bid(11)), ARRAY_A);
+        $sp2b = (float) (TGS_POS_Doc_Lap_Rest::stock_rows(['G5T-SP2'], $SITE, 'sale')[0]['available'] ?? 0);
+        check('quét BH10 bán quá tồn (còn N, bán N+7) → vẫn ghi, tồn −7, tóm tắt quét đếm quá tồn 1, một dòng chờ xem', ($s['applied'] ?? 0) === 1 && ($s['oversold'] ?? 0) === 1
+            && abs($sp2b + 7) < 1e-6 && count($rq) === 1 && (float) $rq[0]['avail'] === $sp2 && $rq[0]['status'] === 'pending', wp_json_encode([$s, $rq, $sp2, $sp2b]));
+        $s = $L::bh10_sweep($SITE, $today);
+        check('quét lại: không ghi lại, không thêm dòng chờ xem, tồn giữ nguyên', ($s['applied'] ?? 0) === 0 && ($s['oversold'] ?? 0) === 0
+            && (int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM {$wpdb->prefix}tgs_pos_stock_review WHERE pg_id = %s", $bid(11))) === 1
+            && abs((float) (TGS_POS_Doc_Lap_Rest::stock_rows(['G5T-SP2'], $SITE, 'sale')[0]['available'] ?? 0) + 7) < 1e-6, wp_json_encode($s));
+    }
     if (class_exists('TGS_Acc_Cli') && method_exists('TGS_Acc_Cli', 'bh10_sweep')) {
         check('lệnh tay wp tgs-acc bh10-sweep có (@subcommand bh10-sweep)', strpos((string) (new ReflectionMethod('TGS_Acc_Cli', 'bh10_sweep'))->getDocComment(), '@subcommand bh10-sweep') !== false);
     }
@@ -438,6 +455,7 @@ try {
     wp_clear_scheduled_hook('tgs_pos_local_reconcile_nightly');
     g5_cleanup_shop();
     $wpdb->query("DELETE FROM {$wpdb->base_prefix}tgs_acc_ketoan_inbox WHERE event_id LIKE 'bh10-sweep:a5e%'");
+    if ($wpdb->get_var("SHOW TABLES LIKE '{$wpdb->prefix}tgs_pos_stock_review'")) $wpdb->query("DELETE FROM {$wpdb->prefix}tgs_pos_stock_review WHERE pg_id LIKE 'a5e%'"); // [2026-12-31 Võ Hoàng] G6b quá tồn
     $orig_branch === null ? TGS_Acc_Site::del($SITE, 'tgs_acc_branch_code') : TGS_Acc_Site::set($SITE, 'tgs_acc_branch_code', $orig_branch);
     $orig_cfg === null ? TGS_Acc_Site::del($SITE, $CFG) : TGS_Acc_Site::set($SITE, $CFG, $orig_cfg);
     $orig_net === null ? delete_site_option($CFG) : update_site_option($CFG, $orig_net);

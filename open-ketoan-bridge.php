@@ -48,6 +48,8 @@
  *   includes/class-tgs-acc-ketoan-session.php G6b — phiên kế toán của thu ngân (vé tgs_pos → /api/v1/auth/wp-sso), đệm theo blog + người dùng, đổi lại khi 401
  *   includes/class-tgs-acc-pos-local.php    G6b — shop nguồn `local` của tgs_pos: gắn đường gửi hộp thư đi (POST /m/pos/orders, offlineCreatedAt,
  *                                           số WP), quét BH10 hằng đêm vào local_ledger qua hộp nhận + luật G2, báo ca kế toán khi đổi nguồn
+ *   includes/class-tgs-acc-bh10-oversold.php G6b — phiếu BH10 về shop `local` bán quá tồn website: vẫn ghi (tồn âm), cờ `oversold` trên dòng
+ *                                           xuất + phiếu bán, hàng "chờ xem" {prefix}tgs_pos_stock_review (kind bh10_oversold; tgs_pos đọc ở đối soát đêm)
  *   includes/class-tgs-acc-promo-local.php  G7 — kéo chương trình KM BH18 + hạn mức (5 phút, khoá website catalog:read) vào bảng mạng của tgs_pos
  *                                           cho shop nguồn `local`; trừ hạn mức khi quét BH10
  *   includes/class-tgs-acc-events.php       SỰ KIỆN: hứng mọi lần ghi phiếu → JSONL theo ngày (uploads/tgs-acc-events) → gửi ERP tức thời,
@@ -97,6 +99,7 @@ require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-masterdata-sync.php';
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-warehouse-sync.php'; // phân kho lấy từ phần mềm kế toán (DM12)
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-ledger-guard.php'; // G2: khoá đường kế toán ghi ngược (chống chéo nguồn, chờ xem BH10 bất thường)
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-ledger-mirror.php'; // lõi ghi bản sao chứng từ kế toán → local_ledger (mọi shop, không cần plugin POS)
+require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-bh10-oversold.php'; // [2026-12-31 Võ Hoàng] G6b — phiếu BH10 về shop local bán quá tồn: cờ quá tồn + hàng chờ xem (UAT 6.4)
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-trade-mapper.php'; // phiếu bán kế toán lập (TradeDoc) → bản sao
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-einvoice-bh10.php'; // [2026-12-17 Võ Hoàng] NT-BH-130 P3 — phát hành hoá đơn phiếu bán BH10 từ bản sao
 require_once TGS_ACC_BRIDGE_PATH . 'includes/class-tgs-acc-ketoan-events.php'; // cửa nhận sự kiện kế toán /wp-json/tgs-acc/v1/ketoan-events

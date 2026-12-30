@@ -521,7 +521,7 @@ final class TGS_Acc_Pos_Local
         $blog = (int) $blog_id ?: (int) get_current_blog_id();
         $date = is_string($date) && preg_match('/^\d{4}-\d{2}-\d{2}$/', $date) ? $date : current_time('Y-m-d');
         $sum = ['date' => $date, 'blog' => $blog, 'at' => gmdate('Y-m-d\TH:i:s\Z'), 'ok' => false, 'fetched' => 0, 'present' => 0, 'held' => 0,
-            'applied' => 0, 'returns' => 0, 'cancelled' => 0, 'skipped' => 0, 'refused' => 0, 'failed' => 0, 'errors' => []];
+            'applied' => 0, 'returns' => 0, 'cancelled' => 0, 'skipped' => 0, 'refused' => 0, 'failed' => 0, 'oversold' => 0, 'errors' => []];
         if (!TGS_Acc_Config::ready_for($blog) || self::paused($blog)) {
             $sum['skipped_reason'] = self::paused($blog) ? 'paused' : 'not_connected';
             return self::sweep_save($blog, $sum, null);
@@ -698,6 +698,8 @@ final class TGS_Acc_Pos_Local
         // [2026-12-25 Võ Hoàng] G7 — phiếu bán vừa ghi về sổ shop: trừ hạn mức khuyến mãi tại chỗ (TGS_Acc_Promo_Local::on_bh10_doc) (đóng góp)
         if ($st === 'applied' && $status === 'approved') do_action('tgs_acc_bh10_doc_applied', $blog, $kind, $id, ($evt['data']['doc'] ?? []) + ['branchCode' => $branch]);
         if ($st === 'applied') $sum[$status === 'cancelled' ? 'cancelled' : ($kind === 'sale_return' ? 'returns' : 'applied')]++;
+        // [2026-12-31 Võ Hoàng] G6b — phiếu bán vừa ghi mà quá tồn website: đếm số mã hàng vào hàng chờ xem (TGS_Acc_Bh10_Oversold) (đóng góp)
+        if ($st === 'applied' && $status === 'approved' && $kind === 'sale' && class_exists('TGS_Acc_Bh10_Oversold')) $sum['oversold'] += TGS_Acc_Bh10_Oversold::pending_of($blog, $id);
         elseif ($st === 'held' || $st === 'ignored') $sum['held']++;
         elseif ($st === 'refused') $sum['refused']++;
         else $sum['skipped']++;
@@ -711,9 +713,9 @@ final class TGS_Acc_Pos_Local
         $state['at'] = $sum['at'];
         $state['last'] = $sum;
         TGS_Acc_Site::set((int) $blog, self::SWEEP_OPTION, $state);
-        error_log(sprintf('[tgs_acc_pos_local] quét BH10 site %d ngày %s: %s đọc %d, có sẵn %d, ghi %d (+%d phiếu trả), huỷ %d, chờ xem %d, từ chối %d, lỗi %d%s',
+        error_log(sprintf('[tgs_acc_pos_local] quét BH10 site %d ngày %s: %s đọc %d, có sẵn %d, ghi %d (+%d phiếu trả), huỷ %d, chờ xem %d, quá tồn %d, từ chối %d, lỗi %d%s',
             (int) $blog, $sum['date'], $sum['ok'] ? 'xong' : 'chưa xong', $sum['fetched'], $sum['present'], $sum['applied'], $sum['returns'], $sum['cancelled'],
-            $sum['held'], $sum['refused'], $sum['failed'], isset($sum['skipped_reason']) ? ' (bỏ qua: ' . $sum['skipped_reason'] . ')' : ''));
+            $sum['held'], (int) ($sum['oversold'] ?? 0), $sum['refused'], $sum['failed'], isset($sum['skipped_reason']) ? ' (bỏ qua: ' . $sum['skipped_reason'] . ')' : ''));
         do_action('tgs_acc_bh10_sweep_done', (int) $blog, $sum);
         return $sum;
     }
