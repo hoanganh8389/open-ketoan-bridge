@@ -5,7 +5,8 @@
  *
  *   wp eval-file wp-content/plugins/open-ketoan-bridge/tests/g7-promo-local-wp-test.php
  *
- * Client kế toán giả trả đúng khuôn API (core.policy.list, pos.promo.limits.log, GET /sale-programs). Mã thử G7B-*, tự dọn; shop thử trả
+ * Client kế toán giả trả đúng khuôn API (core.policy.list, pos.promo.limits.log, GET /sale-programs, pos.promo.quota, pos.bill-z-mode).
+ * [2026-12-30] + hạn mức lượt theo shop local (GET /m/pos/promo/quota) và chế độ bill Z BH17 (GET /m/pos/bill-z-mode). Mã thử G7B-*, tự dọn; shop thử trả
  * về nguồn ketoan.
  */
 // [2026-12-25 Võ Hoàng] G7 — test cầu nối kéo khuyến mãi tại chỗ (đóng góp)
@@ -23,7 +24,9 @@ $SITE = (int) (getenv('POS_SITE') ?: 2);
 $cleanup = function () use ($wpdb, $S, $P, $SITE) {
     if ($S::has_schema()) {
         foreach (['defs', 'limits', 'used', 'uses', 'log'] as $n) $wpdb->query('DELETE FROM ' . $S::table($n) . " WHERE policy_key LIKE 'G7B-%'" . ($n === 'log' ? " OR detail LIKE '%G7B-%'" : ''));
+        if (method_exists($S, 'quota_ready') && $S::quota_ready()) $wpdb->query('DELETE FROM ' . $S::table('quota') . " WHERE policy_key LIKE 'G7B-%'");
     }
+    if (class_exists('TGS_POS_Bill_Z')) delete_site_option(TGS_POS_Bill_Z::MODE_OPTION);
     delete_site_option($P::STATE);
     delete_site_option($P::LOCK);
     delete_site_option($S::SYNC_OPTION);
@@ -50,6 +53,8 @@ $F = [
     'ahead' => ['asOf' => 'x', 'etag' => 'a1', 'items' => [$A, $C]],
     'limits' => ['items' => [['key' => 'G7B-A', 'limits' => ['discountQty' => ['total' => 20, 'perShop' => 8]], 'used' => ['total' => ['gift' => 0, 'discountQty' => 3], 'shops' => [['branch' => 'G7S1', 'unit' => '', 'gift' => 0, 'discountQty' => 3]]]]], 'groups' => []],
     'programs' => [['id' => '9', 'code' => 'G7B-CT', 'isActive' => true, 'validFrom' => $today, 'validTo' => $today, 'quotas' => [['branchCode' => 'G7S1', 'quotaQty' => 5, 'usedQty' => 2, 'remaining' => 3]]]],
+    'quota' => [['key' => 'G7B-A', 'quota' => 3, 'used' => 1, 'left' => 2]],
+    'billz' => ['mode' => 'any'],
     'err' => [],
 ];
 $api = new class($F) {
@@ -65,6 +70,12 @@ $api = new class($F) {
         }
         if ($path === '/api/v1/m/pos/promo/limits/log') return in_array('limits', $this->f['err'], true) ? new WP_Error('FORBIDDEN', 'x', ['status' => 403]) : ['data' => $this->f['limits']];
         if ($path === '/api/v1/sale-programs') return ['data' => $this->f['programs']];
+        if ($path === '/api/v1/m/pos/promo/quota') {
+            if (in_array('quota', $this->f['err'], true)) return new WP_Error('http_503', 'Kế toán không trả lời', ['status' => 503]);
+            $want = explode(',', (string) ($q['keys'] ?? ''));
+            return ['data' => ['branch' => (string) ($q['branch'] ?? ''), 'items' => array_values(array_filter($this->f['quota'], static function ($i) use ($want) { return in_array($i['key'], $want, true); })), 'limits' => []]];
+        }
+        if ($path === '/api/v1/m/pos/bill-z-mode') return in_array('billz', $this->f['err'], true) ? new WP_Error('http_503', 'x', ['status' => 503]) : ['data' => $this->f['billz']];
         return new WP_Error('NOT_FOUND', 'đường lạ ' . $path, ['status' => 404]);
     }
 };
@@ -84,7 +95,20 @@ $check('lượt đầu: nhận 3 bản (A, B, C sắp chạy), bỏ 1 bản sai 
 $check('máy bán thấy A, B, C (C sắp chạy — hiệu lực từ +3 ngày)', $live() === ['G7B-A', 'G7B-B', 'G7B-C'], $live());
 $paths = array_values(array_unique(array_map(static function ($c) { return $c[0]; }, $api->calls)));
 sort($paths);
-$check('chỉ gọi 3 đường đọc catalog:read (không /m/pos/promo/limits cần pos:sell)', $paths === ['/api/v1/m/pos/promo/limits/log', '/api/v1/policies', '/api/v1/sale-programs'], $paths);
+// tgs_pos bản cũ (chưa có hàm hạn mức lượt / bill Z) → cầu nối chỉ gọi 3 đường như trước.
+$NEW = function_exists('tgs_pos_promo_store_quotas') && function_exists('tgs_pos_store_bill_z_mode');
+$check('chỉ gọi đường đọc catalog:read (không /m/pos/promo/limits cần pos:sell)', $paths === ($NEW
+    ? ['/api/v1/m/pos/bill-z-mode', '/api/v1/m/pos/promo/limits/log', '/api/v1/m/pos/promo/quota', '/api/v1/policies', '/api/v1/sale-programs']
+    : ['/api/v1/m/pos/promo/limits/log', '/api/v1/policies', '/api/v1/sale-programs']), $paths);
+if ($NEW) {
+// [2026-12-30] hạn mức lượt + chế độ bill Z
+$BR = function_exists('tgs_pos_promo_local_branches') ? tgs_pos_promo_local_branches() : [];
+$qcalls = array_values(array_filter($api->calls, static function ($c) { return $c[0] === '/api/v1/m/pos/promo/quota'; }));
+$check('hỏi lượt từng shop local, mã = các chương trình đang chạy', $BR && count($qcalls) === count($BR) && $qcalls[0][1]['branch'] === $BR[0] && in_array('G7B-A', explode(',', $qcalls[0][1]['keys']), true), [$BR, $qcalls]);
+$qs = $BR ? $S::quota_state($BR[0], ['G7B-A', 'G7B-B']) : [];
+$check('hạn mức lượt kéo về: G7B-A 3 lượt, kế toán đã dùng 1 → còn 2; G7B-B không hạn mức', $qs === [['key' => 'G7B-A', 'quota' => 3, 'used' => 1, 'left' => 2]], $qs);
+$check('chế độ bill Z BH17 kéo về: any', TGS_POS_Bill_Z::mode() === 'any' && ($r['billZ']['stat']['mode'] ?? '') === 'any', $r['billZ'] ?? null);
+}
 $ahead_q = array_values(array_filter($api->calls, static function ($c) { return isset($c[1]['at']); }));
 $check('kéo trước chương trình sắp chạy: ?at = hôm nay + N ngày, domain=sale', $ahead_q && $ahead_q[0][1]['domain'] === 'sale' && $ahead_q[0][1]['at'] === $P::ahead_day($P::ahead_days()), $ahead_q);
 $lf = array_values(array_filter($S::limits_for('G7S1'), static function ($x) { return $x['policyKey'] === 'G7B-A'; }));
@@ -106,12 +130,17 @@ $F['today']['etag'] = 'e2';
 $F['err'] = ['ahead'];
 $r = $P::run(['api' => $api]);
 $check('lần kéo thiếu nửa (mốc trước lỗi): báo lỗi ahead, không gỡ B', strpos($r['defs']['error'] ?? '', 'ahead:') === 0 && $r['defs']['stat']['removed'] === 0 && in_array('G7B-B', $live(), true), $r['defs']);
-$F['err'] = ['today', 'limits'];
+$F['err'] = ['today', 'limits', 'quota', 'billz'];
+$F['billz'] = ['mode' => 'gift_only'];
 $r = $P::run(['api' => $api]);
+if ($NEW) $check('kế toán sập: hạn mức lượt + chế độ bill Z báo lỗi, giữ nguyên (còn 2 lượt, any)', !empty($r['quota']['error']) && !empty($r['billZ']['error'])
+    && ($S::quota_state($BR[0] ?? '', ['G7B-A'])[0]['left'] ?? -1) === 2 && TGS_POS_Bill_Z::mode() === 'any', [$r['quota'] ?? null, $r['billZ'] ?? null]);
 $check('kế toán sập hẳn: không ghi gì, chương trình đã có vẫn chạy', strpos($r['defs']['error'] ?? '', 'today:') === 0 && !isset($r['defs']['stat']) && in_array('G7B-B', $live(), true), $r['defs']);
 $check('kế toán sập: hạn mức báo lỗi, giữ nguyên sổ (còn lại vẫn 5)', !empty($r['limits']['error']) && (float) array_values(array_filter($S::limits_for('G7S1'), static function ($x) { return $x['policyKey'] === 'G7B-A'; }))[0]['discountQty']['remaining'] === 5.0, $r['limits']);
 $F['err'] = [];
+$F['quota'] = [];
 $r = $P::run(['api' => $api]);
+if ($NEW) $check('kế toán bỏ hạn mức lượt của mã → shop xoá dòng (không giới hạn); chế độ bill Z về gift_only', $S::quota_state($BR[0] ?? '', ['G7B-A']) === [] && TGS_POS_Bill_Z::mode() === 'gift_only', [$r['quota'] ?? null]);
 $check('kế toán sống lại, lần kéo trọn vẹn: gỡ B (kế toán đã xoá)', $r['defs']['stat']['removed'] >= 1 && !in_array('G7B-B', $live(), true) && in_array('G7B-A', $live(), true), [$r['defs'], $live()]);
 
 // ----------------------------------------------------------------------------- used = max(WP, kế toán)

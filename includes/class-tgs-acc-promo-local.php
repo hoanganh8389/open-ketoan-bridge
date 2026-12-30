@@ -10,12 +10,16 @@
  *   2. GET /api/v1/m/pos/promo/limits/log          (hạn mức số lượng NT-BH-088 + số đã dùng tổng / từng shop) → tgs_pos_promo_store_limits():
  *      tgs_pos giữ số đã dùng = max(WP, kế toán) (quyết định 4).
  *   3. GET /api/v1/sale-programs                    (hạn mức chương trình bán BH12 theo shop) → tgs_pos_promo_store_programs().
+ *   4. [2026-12-30] GET /api/v1/m/pos/promo/quota?branch=<shop local>&keys=<mã đang chạy, ≤ 100 / lần> (hạn mức LƯỢT NT-BH-025 + số kế toán
+ *      đếm, từng shop `local`) → tgs_pos_promo_store_quotas(). Một lần gọi của shop lỗi → giữ nguyên hạn mức lượt đã có của shop đó.
+ *   5. [2026-12-30] GET /api/v1/m/pos/bill-z-mode   (BH17 "bill Z nhận gì": gift_only | any) → tgs_pos_store_bill_z_mode(). Lỗi → giữ chế độ cũ.
+ *   Bước 4 / 5 chỉ chạy khi tgs_pos có hàm tương ứng (bản tgs_pos cũ → bỏ qua, không lỗi).
  * Móc thêm: quét phiếu BH10 hằng đêm (G6b, TGS_Acc_Pos_Local) ghi được phiếu bán mới → tgs_pos_promo_consume_doc() trừ hạn mức (không chặn).
  *
  * CỔNG: nhận thẳng (quyết định 3) — cầu nối không duyệt; tgs_pos chỉ kiểm khuôn rule contract và ghi nhật ký. Khác G4b
  * (TGS_Acc_Masterdata_Sync: bảng tgs_acc_md_* + hàng chờ duyệt) — hai đường độc lập, G4b không bị đổi.
  *
- * XÁC THỰC: khoá API website hiện có. Ba lệnh trên đều cần đúng catalog:read — quyền khoá website đã dùng cho G4b / danh mục / kho quà.
+ * XÁC THỰC: khoá API website hiện có. Các lệnh trên đều cần đúng catalog:read — quyền khoá website đã dùng cho G4b / danh mục / kho quà.
  * KHÔNG mở rộng phạm vi khoá, không thêm danh tính mới. Không dùng GET /m/pos/promo/limits (cần pos:sell).
  *
  * Bảng do tgs_pos sở hữu; cầu nối chỉ gọi hàm của tgs_pos (function_exists). Tắt tgs_pos / bản tgs_pos cũ → không làm gì.
@@ -36,6 +40,9 @@ final class TGS_Acc_Promo_Local
     const POLICIES_PATH = '/api/v1/policies';
     const LIMITS_PATH = '/api/v1/m/pos/promo/limits/log';
     const PROGRAMS_PATH = '/api/v1/sale-programs';
+    const QUOTA_PATH = '/api/v1/m/pos/promo/quota';
+    const BILLZ_PATH = '/api/v1/m/pos/bill-z-mode';
+    const QUOTA_KEYS_PER_CALL = 100;
     const AHEAD_DAYS = 7;
 
     public static function init()
@@ -117,6 +124,11 @@ final class TGS_Acc_Promo_Local
             $out['defs'] = self::pull_defs($api, $state['defs'] ?? [], !empty($o['full']));
             $out['limits'] = self::pull_limits($api);
             $out['programs'] = self::pull_programs($api);
+            // [2026-12-30 Võ Hoàng] G7 — hạn mức lượt theo shop + chế độ bill Z BH17 cho shop local (tgs_pos bản mới mới có hàm ghi) (đóng góp)
+            if (function_exists('tgs_pos_promo_store_quotas') && function_exists('tgs_pos_promo_local_branches') && function_exists('tgs_pos_promo_live_keys')) {
+                $out['quota'] = self::pull_quota($api);
+            }
+            if (function_exists('tgs_pos_store_bill_z_mode')) $out['billZ'] = self::pull_bill_z($api);
             foreach ($out as $k => $r) {
                 $state[$k] = ['at' => gmdate('Y-m-d\TH:i:s\Z'), 'etag' => $r['etag'] ?? ($state[$k]['etag'] ?? ''), 'error' => $r['error'] ?? '', 'stat' => $r['stat'] ?? null,
                     'okAt' => empty($r['error']) ? gmdate('Y-m-d\TH:i:s\Z') : ($state[$k]['okAt'] ?? null)];
@@ -194,6 +206,41 @@ final class TGS_Acc_Promo_Local
             }
         }
         return ['stat' => tgs_pos_promo_store_programs($rows, ['complete' => true])];
+    }
+
+    /** Hạn mức lượt của từng shop `local` cho các mã đang chạy (Core quotaState: chỉ mã có hạn mức ở shop). */
+    private static function pull_quota($api)
+    {
+        $keys = array_values(array_filter((array) tgs_pos_promo_live_keys(), 'is_string'));
+        $stat = ['branches' => 0, 'keys' => 0, 'cleared' => 0, 'rejected' => 0];
+        $errs = [];
+        foreach ((array) tgs_pos_promo_local_branches() as $branch) {
+            if (!is_string($branch) || $branch === '') continue;
+            $items = [];
+            $bad = '';
+            foreach ($keys ? array_chunk($keys, self::QUOTA_KEYS_PER_CALL) : [] as $chunk) {
+                $res = $api->get(self::QUOTA_PATH, ['branch' => $branch, 'keys' => implode(',', $chunk)]);
+                if (is_wp_error($res)) { $bad = self::code($res); break; }
+                $data = $res['data'] ?? null;
+                if (!is_array($data) || !isset($data['items']) || !is_array($data['items']) || (isset($data['branch']) && (string) $data['branch'] !== $branch)) { $bad = 'shape'; break; }
+                foreach ($data['items'] as $it) $items[] = $it;
+            }
+            if ($bad !== '') { $errs[] = $branch . ':' . $bad; continue; }
+            $r = tgs_pos_promo_store_quotas($branch, $items, ['keys' => $keys]);
+            $stat['branches']++;
+            foreach (['keys', 'cleared', 'rejected'] as $k) $stat[$k] += (int) ($r[$k] ?? 0);
+        }
+        return ['stat' => $stat] + ($errs ? ['error' => implode(' ', array_slice($errs, 0, 10))] : []);
+    }
+
+    /** Chế độ bill Z của BH17 (khoá bizcity.pos.bill_z_mode). */
+    private static function pull_bill_z($api)
+    {
+        $res = $api->get(self::BILLZ_PATH, []);
+        if (is_wp_error($res)) return ['error' => self::code($res)];
+        $mode = $res['data']['mode'] ?? null;
+        if (!in_array($mode, ['gift_only', 'any'], true)) return ['error' => 'shape'];
+        return ['stat' => ['mode' => $mode, 'stored' => (bool) tgs_pos_store_bill_z_mode($mode)]];
     }
 
     /**
