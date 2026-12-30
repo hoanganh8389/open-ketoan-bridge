@@ -13,7 +13,15 @@
  *   4. [2026-12-30] GET /api/v1/m/pos/promo/quota?branch=<shop local>&keys=<mã đang chạy, ≤ 100 / lần> (hạn mức LƯỢT NT-BH-025 + số kế toán
  *      đếm, từng shop `local`) → tgs_pos_promo_store_quotas(). Một lần gọi của shop lỗi → giữ nguyên hạn mức lượt đã có của shop đó.
  *   5. [2026-12-30] GET /api/v1/m/pos/bill-z-mode   (BH17 "bill Z nhận gì": gift_only | any) → tgs_pos_store_bill_z_mode(). Lỗi → giữ chế độ cũ.
- *   Bước 4 / 5 chỉ chạy khi tgs_pos có hàm tương ứng (bản tgs_pos cũ → bỏ qua, không lỗi).
+ *   6. [2026-12-30] Lượt theo khách (hạn mức `@khach`, open-ketoan NT-BH-151): GET …/promo/quota?branch=&keys=<mã đang chạy>&phone=000000000
+ *      (SĐT không có khách — chỉ để lấy MỨC lượt mỗi khách của mọi chương trình) → tgs_pos_promo_store_customer_quota() (mức chung).
+ *      Số khách đã dùng hỏi LÚC BÁN: bộ lọc tgs_pos_promo_customer_refresh (tgs_pos gọi khi đơn có mã hạn mức theo khách) → phiên thu ngân
+ *      (catalog:read), chờ ngắn 3 giây, đệm 60 giây; lỗi → nghỉ 60 giây, tgs_pos đếm đơn WP.
+ *   7. [2026-12-30] Nhóm / nhãn (mỗi giờ, chỉ khi có chương trình phạm vi nhóm / nhãn): GET /api/v1/item-classes/group + GET /api/v1/products
+ *      (trang 200 mã) → tgs_pos_promo_store_classes() (thay trọn bộ; kéo lỗi giữa chừng → giữ bộ cũ).
+ *   8. [2026-12-30] Lô còn tồn (15 phút, từng shop local, chỉ khi có chương trình lọc lô / HSD): GET …/promo/quota?branch=&lots=1
+ *      → tgs_pos_promo_store_lots(). Kế toán bản cũ (không trả `lots` / `customer`) → báo lỗi 'unsupported', không ghi.
+ *   Bước 4 – 8 chỉ chạy khi tgs_pos có hàm tương ứng (bản tgs_pos cũ → bỏ qua, không lỗi).
  * Móc thêm: quét phiếu BH10 hằng đêm (G6b, TGS_Acc_Pos_Local) ghi được phiếu bán mới → tgs_pos_promo_consume_doc() trừ hạn mức (không chặn).
  *
  * CỔNG: nhận thẳng (quyết định 3) — cầu nối không duyệt; tgs_pos chỉ kiểm khuôn rule contract và ghi nhật ký. Khác G4b
@@ -44,6 +52,18 @@ final class TGS_Acc_Promo_Local
     const BILLZ_PATH = '/api/v1/m/pos/bill-z-mode';
     const QUOTA_KEYS_PER_CALL = 100;
     const AHEAD_DAYS = 7;
+    const GROUPS_PATH = '/api/v1/item-classes/group';
+    const PRODUCTS_PATH = '/api/v1/products';
+    const PRODUCTS_PAGE = 200;
+    const PRODUCTS_MAX_PAGES = 500;
+    const CLASSES_EVERY = 3600;
+    const LOTS_EVERY = 900;
+    /** SĐT không thuộc khách nào: hỏi mức lượt mỗi khách (kế toán trả mọi chương trình `@khach`, used = 0). */
+    const NO_PHONE = '000000000';
+    const CUST_PERMS = ['catalog:read'];
+    const CUST_TIMEOUT = 3;
+    const CUST_CACHE = 60;
+    const CUST_BACKOFF = 'tgs_acc_promo_cust_backoff';
 
     public static function init()
     {
@@ -54,6 +74,7 @@ final class TGS_Acc_Promo_Local
         add_action(self::CRON, [__CLASS__, 'cron']);
         add_action('init', [__CLASS__, 'ensure_scheduled'], 40);
         add_action('tgs_acc_bh10_doc_applied', [__CLASS__, 'on_bh10_doc'], 10, 4);
+        add_filter('tgs_pos_promo_customer_refresh', [__CLASS__, 'refresh_customer'], 10, 4);
     }
 
     /** tgs_pos có đủ hàm G7 (bản cũ / tắt → false). */
@@ -129,6 +150,17 @@ final class TGS_Acc_Promo_Local
                 $out['quota'] = self::pull_quota($api);
             }
             if (function_exists('tgs_pos_store_bill_z_mode')) $out['billZ'] = self::pull_bill_z($api);
+            // [2026-12-30 Võ Hoàng] G7 — mức lượt theo khách, nhóm / nhãn, lô còn tồn cho chương trình phạm vi nhóm / nhãn / lọc lô (đóng góp)
+            if (function_exists('tgs_pos_promo_store_customer_quota') && function_exists('tgs_pos_promo_local_branches') && function_exists('tgs_pos_promo_live_keys')) {
+                $out['custDef'] = self::pull_cust_def($api);
+            }
+            $needs = function_exists('tgs_pos_promo_context_needs') ? (array) tgs_pos_promo_context_needs() : [];
+            if (!empty($needs['classes']) && function_exists('tgs_pos_promo_store_classes') && (!empty($o['full']) || self::due($state['classes'] ?? [], self::CLASSES_EVERY))) {
+                $out['classes'] = self::pull_classes($api);
+            }
+            if (!empty($needs['lots']) && function_exists('tgs_pos_promo_store_lots') && function_exists('tgs_pos_promo_local_branches') && (!empty($o['full']) || self::due($state['lots'] ?? [], self::LOTS_EVERY))) {
+                $out['lots'] = self::pull_lots($api);
+            }
             foreach ($out as $k => $r) {
                 $state[$k] = ['at' => gmdate('Y-m-d\TH:i:s\Z'), 'etag' => $r['etag'] ?? ($state[$k]['etag'] ?? ''), 'error' => $r['error'] ?? '', 'stat' => $r['stat'] ?? null,
                     'okAt' => empty($r['error']) ? gmdate('Y-m-d\TH:i:s\Z') : ($state[$k]['okAt'] ?? null)];
@@ -231,6 +263,114 @@ final class TGS_Acc_Promo_Local
             foreach (['keys', 'cleared', 'rejected'] as $k) $stat[$k] += (int) ($r[$k] ?? 0);
         }
         return ['stat' => $stat] + ($errs ? ['error' => implode(' ', array_slice($errs, 0, 10))] : []);
+    }
+
+    /** Lần kéo thành công gần nhất cũ hơn $every giây (hoặc lần trước lỗi). */
+    private static function due(array $st, $every)
+    {
+        $ok = isset($st['okAt']) && is_string($st['okAt']) ? strtotime($st['okAt']) : false;
+        return $ok === false || !empty($st['error']) || time() - $ok >= $every;
+    }
+
+    /** Mức lượt mỗi khách (`@khach`) của các chương trình đang chạy — hỏi bằng SĐT không thuộc khách nào. */
+    private static function pull_cust_def($api)
+    {
+        $keys = array_values(array_filter((array) tgs_pos_promo_live_keys(), 'is_string'));
+        $branches = array_values(array_filter((array) tgs_pos_promo_local_branches(), 'is_string'));
+        if (!$keys || !$branches) return ['stat' => ['keys' => 0, 'skipped' => !$keys ? 'no-keys' : 'no-branch']];
+        $items = [];
+        foreach (array_chunk($keys, self::QUOTA_KEYS_PER_CALL) as $chunk) {
+            $res = $api->get(self::QUOTA_PATH, ['branch' => $branches[0], 'keys' => implode(',', $chunk), 'phone' => self::NO_PHONE]);
+            if (is_wp_error($res)) return ['error' => self::code($res)];
+            $c = $res['data']['customer'] ?? null;
+            if (!is_array($c)) return ['error' => 'unsupported'];
+            if (!isset($c['items']) || !is_array($c['items'])) return ['error' => 'shape'];
+            foreach ($c['items'] as $it) $items[] = $it;
+        }
+        // Chỉ ghi MỨC (không SĐT): số đã dùng của SĐT giả không ghi.
+        return ['stat' => tgs_pos_promo_store_customer_quota(['phone' => '', 'code' => null, 'items' => $items], ['keys' => $keys, 'complete' => true])];
+    }
+
+    /** Nhóm hàng (cây) + mã → nhóm / nhãn — trọn bộ hoặc không ghi gì. */
+    private static function pull_classes($api)
+    {
+        $res = $api->get(self::GROUPS_PATH, []);
+        if (is_wp_error($res)) return ['error' => 'group:' . self::code($res)];
+        $groups = $res['data'] ?? null;
+        if (!is_array($groups) || ($groups && !isset($groups[0]))) return ['error' => 'group:shape'];
+        $items = [];
+        for ($page = 1; $page <= self::PRODUCTS_MAX_PAGES; $page++) {
+            $r = $api->get(self::PRODUCTS_PATH, ['page' => $page, 'pageSize' => self::PRODUCTS_PAGE]);
+            if (is_wp_error($r)) return ['error' => 'products:' . self::code($r)];
+            $rows = $r['data'] ?? null;
+            if (!is_array($rows) || ($rows && !isset($rows[0]))) return ['error' => 'products:shape'];
+            foreach ($rows as $p) {
+                if (is_array($p) && is_string($p['sku'] ?? null)) $items[] = ['sku' => $p['sku'], 'groupCode' => $p['groupCode'] ?? null, 'brandCode' => $p['brandCode'] ?? null];
+            }
+            if (count($rows) < self::PRODUCTS_PAGE) return ['stat' => tgs_pos_promo_store_classes($groups, $items, ['complete' => true]) + ['pages' => $page]];
+        }
+        return ['error' => 'products:too-many'];
+    }
+
+    /** Lô còn tồn ở kho mặc định của từng shop local (thứ tự kế toán dự phân lô). */
+    private static function pull_lots($api)
+    {
+        $stat = ['branches' => 0, 'lots' => 0, 'rejected' => 0];
+        $errs = [];
+        foreach ((array) tgs_pos_promo_local_branches() as $branch) {
+            if (!is_string($branch) || $branch === '') continue;
+            $res = $api->get(self::QUOTA_PATH, ['branch' => $branch, 'keys' => '', 'lots' => '1']);
+            if (is_wp_error($res)) { $errs[] = $branch . ':' . self::code($res); continue; }
+            $data = $res['data'] ?? null;
+            if (!is_array($data) || (isset($data['branch']) && (string) $data['branch'] !== $branch)) { $errs[] = $branch . ':shape'; continue; }
+            if (!isset($data['lots']) || !is_array($data['lots']) || !isset($data['lots']['items']) || !is_array($data['lots']['items'])) { $errs[] = $branch . ':unsupported'; continue; }
+            $r = tgs_pos_promo_store_lots($branch, $data['lots']);
+            $stat['branches']++;
+            $stat['lots'] += (int) ($r['lots'] ?? 0);
+            $stat['rejected'] += (int) ($r['rejected'] ?? 0);
+        }
+        return ['stat' => $stat] + ($errs ? ['error' => implode(' ', array_slice($errs, 0, 10))] : []);
+    }
+
+    /**
+     * Bộ lọc tgs_pos_promo_customer_refresh (tgs_pos gọi lúc nhận đơn shop local có mã hạn mức theo khách, ngoài giao dịch): hỏi kế toán số
+     * lượt khách đã dùng bằng phiên thu ngân đang bán (catalog:read), chờ ngắn; ghi qua tgs_pos_promo_store_customer_quota(). Đệm 60 giây theo
+     * SĐT × mã; lỗi → nghỉ 60 giây (đơn kế tiếp không chờ). Không chặn bán: lỗi thì tgs_pos đếm đơn WP.
+     * @return mixed $v nguyên (true khi đã ghi số mới)
+     */
+    public static function refresh_customer($v, $branch, $phone, $keys)
+    {
+        if (!function_exists('tgs_pos_promo_store_customer_quota') || !class_exists('TGS_Acc_Ketoan_Session')) return $v;
+        $phone = preg_replace('/\D+/', '', (string) $phone);
+        $keys = array_values(array_filter((array) $keys, static function ($k) { return is_string($k) && $k !== ''; }));
+        $branch = (string) $branch;
+        if (strlen($phone) < 9 || !$keys || $branch === '') return $v;
+        sort($keys, SORT_STRING);
+        $keys = array_slice($keys, 0, self::QUOTA_KEYS_PER_CALL);
+        $cache = 'tgs_acc_promo_cust_' . md5($phone . '|' . implode(',', $keys));
+        if (get_site_transient($cache)) return $v;
+        if (get_site_transient(self::CUST_BACKOFF)) return $v;
+        $blog = get_current_blog_id();
+        $user = get_current_user_id();
+        if ($user <= 0) return $v;
+        $keep = TGS_Acc_Api_Client::$request_timeout;
+        TGS_Acc_Api_Client::$request_timeout = self::CUST_TIMEOUT;
+        try {
+            $res = TGS_Acc_Ketoan_Session::call($blog, $user, self::CUST_PERMS, static function (TGS_Acc_Api_Client $c, $sess_branch) use ($branch, $phone, $keys) {
+                return $c->with_headers(['X-Branch' => $sess_branch ?: $branch])->get(self::QUOTA_PATH, ['branch' => $branch, 'keys' => implode(',', $keys), 'phone' => $phone]);
+            }, false);
+        } finally {
+            TGS_Acc_Api_Client::$request_timeout = $keep;
+        }
+        $c = is_wp_error($res) ? null : ($res['data']['customer'] ?? null);
+        if (!is_array($c) || !isset($c['items']) || !is_array($c['items'])) {
+            set_site_transient(self::CUST_BACKOFF, is_wp_error($res) ? self::code($res) : 'shape', self::CUST_CACHE);
+            return $v;
+        }
+        $c['phone'] = $phone;
+        tgs_pos_promo_store_customer_quota($c, ['keys' => $keys]);
+        set_site_transient($cache, 1, self::CUST_CACHE);
+        return true;
     }
 
     /** Chế độ bill Z của BH17 (khoá bizcity.pos.bill_z_mode). */

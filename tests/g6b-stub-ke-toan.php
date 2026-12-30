@@ -35,6 +35,10 @@
  *   [2026-12-30 Võ Hoàng] control.stock_docs_sources = [nguồn kế toán nhận] (có thì sources lạ → 400 VALIDATION như zod enum của kế toán cũ)
  *   GET  /api/v1/purchase/stock-ledger  sổ kho theo mặt hàng (MH24): control.stock_ledger[<mã kho | *>] = [{sku, closeQty}…] theo warehouseCodes
  *                                     (không có → '*'); trả {from, to, rows}; control.stock_ledger_mode = ok | e500
+ *   [2026-12-30 Võ Hoàng] NT-BH-151 — lượt theo khách (catalog:read, phiên):
+ *   GET  /api/v1/m/pos/promo/quota?phone=  control.cust[<SĐT chữ số>] = { code, partners, items: [{key, quota, used}] } (không có → khách chưa có,
+ *                                     items = control.cust_def lọc keys, used 0); SĐT < 9 số → 400; control.cust_mode = ok | e500 | old (kế toán cũ:
+ *                                     không trả khoá customer) | slow (ngủ control.slow giây)
  */
 // [2026-12-24 Nguyễn Văn Thủy] G6b — máy kế toán giả cho bài kiểm cầu nối shop nguồn local (đóng góp)
 $dir = getenv('G6B_STUB_DIR') ?: sys_get_temp_dir();
@@ -95,6 +99,7 @@ if (strpos($path, '/api/v1/m/pos/') === 0) $need = preg_match('#^/api/v1/m/pos/o
 if (preg_match('#^/api/v1/m/pos/orders/([^/]+)/#', $path, $pm)) $log += ['orderId' => rawurldecode($pm[1]), 'source' => $body['source'] ?? null, 'amount' => $body['amount'] ?? null, 'reason' => $body['reason'] ?? null];
 if (strpos($path, '/api/v1/m/phieu-ban/') === 0) $need = 'phieu-ban:read';
 if (strpos($path, '/api/v1/kho/transfers') === 0) $need = 'kho:transfer-read';
+if ($path === '/api/v1/m/pos/promo/quota') $need = 'catalog:read'; // [2026-12-30 Võ Hoàng] NT-BH-151 (đóng góp)
 if (strpos($path, '/api/v1/purchase/stock-ledger') === 0) $need = 'mua-hang:stock-ledger-read'; // [2026-12-30 Võ Hoàng] NT-BH-150 (+ sổ kho theo mặt hàng) (đóng góp)
 if (preg_match('#^/api/v1/m/pos/(returns|exchanges|return-approvals)(/|$)#', $path)) {
     $need = 'pos:return';
@@ -307,6 +312,27 @@ if ($method === 'GET' && $path === '/api/v1/purchase/stock-ledger/docs') {
         $rows[] = $d;
     }
     $out(200, ['ok' => true, 'data' => $rows, 'meta' => ['total' => count($rows), 'page' => 1, 'pageSize' => count($rows)]]);
+}
+// [2026-12-30 Võ Hoàng] NT-BH-151 — lượt theo khách tra theo SĐT (đóng góp)
+if ($method === 'GET' && $path === '/api/v1/m/pos/promo/quota') {
+    $mode = $ctl['cust_mode'] ?? 'ok';
+    if ($mode === 'slow') sleep((int) ($ctl['slow'] ?? 5));
+    if ($mode === 'e500') $err(500, 'INTERNAL', 'Lỗi máy chủ');
+    $keys = array_values(array_filter(array_map('trim', explode(',', (string) ($_GET['keys'] ?? '')))));
+    $data = ['branch' => (string) ($_GET['branch'] ?? ''), 'items' => [], 'limits' => []];
+    if (isset($_GET['phone']) && $mode !== 'old') {
+        $digits = preg_replace('/\D+/', '', (string) $_GET['phone']);
+        if (strlen($digits) < 9) $err(400, 'VALIDATION_ERROR', 'SĐT khách phải đủ ít nhất 9 chữ số');
+        $c = $ctl['cust'][$digits] ?? null;
+        $items = [];
+        foreach ((array) (is_array($c) ? ($c['items'] ?? []) : ($ctl['cust_def'] ?? [])) as $it) {
+            if ($keys && !in_array($it['key'], $keys, true)) continue;
+            $used = is_array($c) ? (int) ($it['used'] ?? 0) : 0;
+            $items[] = ['key' => $it['key'], 'quota' => (int) $it['quota'], 'used' => $used, 'left' => max(0, (int) $it['quota'] - $used)];
+        }
+        $data['customer'] = ['phone' => $digits, 'code' => is_array($c) ? ($c['code'] ?? null) : null, 'partners' => is_array($c) ? (array) ($c['partners'] ?? []) : [], 'items' => $items];
+    }
+    $out(200, ['ok' => true, 'data' => $data]);
 }
 // [2026-12-30 Võ Hoàng] Sổ kho theo mặt hàng (đối soát tồn theo mã × kho của shop local) (đóng góp)
 if ($method === 'GET' && $path === '/api/v1/purchase/stock-ledger') {
