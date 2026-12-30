@@ -32,6 +32,9 @@
  *   [2026-12-30 Võ Hoàng] NT-BH-150 — sổ kho theo chứng từ (mua-hang:stock-ledger-read, phiên):
  *   GET  /api/v1/purchase/stock-ledger/docs  control.stock_docs = [PhieuSoKho…] lọc branchCodes (chi nhánh chứng từ hoặc dòng; dòng lọc theo
  *                                     chi nhánh) / from / to theo docDate / sources; control.stock_docs_mode = ok | e500 | slow
+ *   [2026-12-30 Võ Hoàng] control.stock_docs_sources = [nguồn kế toán nhận] (có thì sources lạ → 400 VALIDATION như zod enum của kế toán cũ)
+ *   GET  /api/v1/purchase/stock-ledger  sổ kho theo mặt hàng (MH24): control.stock_ledger[<mã kho | *>] = [{sku, closeQty}…] theo warehouseCodes
+ *                                     (không có → '*'); trả {from, to, rows}; control.stock_ledger_mode = ok | e500
  */
 // [2026-12-24 Nguyễn Văn Thủy] G6b — máy kế toán giả cho bài kiểm cầu nối shop nguồn local (đóng góp)
 $dir = getenv('G6B_STUB_DIR') ?: sys_get_temp_dir();
@@ -92,7 +95,7 @@ if (strpos($path, '/api/v1/m/pos/') === 0) $need = preg_match('#^/api/v1/m/pos/o
 if (preg_match('#^/api/v1/m/pos/orders/([^/]+)/#', $path, $pm)) $log += ['orderId' => rawurldecode($pm[1]), 'source' => $body['source'] ?? null, 'amount' => $body['amount'] ?? null, 'reason' => $body['reason'] ?? null];
 if (strpos($path, '/api/v1/m/phieu-ban/') === 0) $need = 'phieu-ban:read';
 if (strpos($path, '/api/v1/kho/transfers') === 0) $need = 'kho:transfer-read';
-if (strpos($path, '/api/v1/purchase/stock-ledger/') === 0) $need = 'mua-hang:stock-ledger-read'; // [2026-12-30 Võ Hoàng] NT-BH-150 (đóng góp)
+if (strpos($path, '/api/v1/purchase/stock-ledger') === 0) $need = 'mua-hang:stock-ledger-read'; // [2026-12-30 Võ Hoàng] NT-BH-150 (+ sổ kho theo mặt hàng) (đóng góp)
 if (preg_match('#^/api/v1/m/pos/(returns|exchanges|return-approvals)(/|$)#', $path)) {
     $need = 'pos:return';
     if (is_array($body)) $log += ['approvalId' => $body['approvalId'] ?? ($body['return']['approvalId'] ?? null), 'returnId' => $body['return']['id'] ?? null,
@@ -293,6 +296,7 @@ if ($method === 'GET' && $path === '/api/v1/purchase/stock-ledger/docs') {
     $codes = array_filter(array_map('strtoupper', array_map('trim', explode(',', (string) ($_GET['branchCodes'] ?? '')))));
     if (!$codes || empty($_GET['from']) || empty($_GET['to'])) $err(400, 'VALIDATION', 'Cần from, to, branchCodes');
     $src = array_filter(array_map('trim', explode(',', (string) ($_GET['sources'] ?? ''))));
+    if (isset($ctl['stock_docs_sources']) && array_diff($src, (array) $ctl['stock_docs_sources'])) $err(400, 'VALIDATION', 'Dữ liệu không hợp lệ', ['sources' => 'Invalid enum value']);
     $rows = [];
     foreach ((array) ($ctl['stock_docs'] ?? []) as $d) {
         $lines = array_values(array_filter((array) ($d['lines'] ?? []), static function ($l) use ($codes) { return in_array(strtoupper((string) ($l['branchCode'] ?? '')), $codes, true); }));
@@ -303,5 +307,12 @@ if ($method === 'GET' && $path === '/api/v1/purchase/stock-ledger/docs') {
         $rows[] = $d;
     }
     $out(200, ['ok' => true, 'data' => $rows, 'meta' => ['total' => count($rows), 'page' => 1, 'pageSize' => count($rows)]]);
+}
+// [2026-12-30 Võ Hoàng] Sổ kho theo mặt hàng (đối soát tồn theo mã × kho của shop local) (đóng góp)
+if ($method === 'GET' && $path === '/api/v1/purchase/stock-ledger') {
+    if (($ctl['stock_ledger_mode'] ?? 'ok') === 'e500') $err(500, 'INTERNAL', 'Lỗi máy chủ');
+    if (empty($_GET['from']) || empty($_GET['to'])) $err(400, 'VALIDATION', 'Cần from, to');
+    $wh = trim((string) ($_GET['warehouseCodes'] ?? ''));
+    $out(200, ['ok' => true, 'data' => ['from' => $_GET['from'], 'to' => $_GET['to'], 'rows' => array_values((array) ($ctl['stock_ledger'][$wh !== '' ? $wh : '*'] ?? []))]]);
 }
 $err(404, 'NOT_FOUND', 'Không có đường ' . $path);
