@@ -288,6 +288,11 @@ final class TGS_Acc_Ledger_Mirror
         if (!$deleted && !empty($ids['return']) && !empty($item_ids['return'])) {
             self::link_return_sources((int) $ids['return'], $item_ids['return']);
         }
+        // [2026-12-31 Võ Hoàng] G6b — phiếu BH10 về shop local bán quá tồn website: vẫn ghi (tồn âm), gắn cờ + hàng chờ xem (UAT 6.4) (đóng góp)
+        if ($entity === 'manual_sale' && !$deleted && class_exists('TGS_Acc_Bh10_Oversold')) {
+            $ov = TGS_Acc_Bh10_Oversold::mark($pg_id, $ids, $item_ids, !$known);
+            if (is_wp_error($ov)) return $ov;
+        }
 
         foreach (array_diff_key($known, $ids) as $role => $ledger_id) {
             $wpdb->update($ledger_t, ['is_deleted' => 1, 'deleted_at' => $now, 'updated_at' => $now], ['local_ledger_id' => $ledger_id]);
