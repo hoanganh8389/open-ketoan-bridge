@@ -124,8 +124,9 @@ try {
     check('POST /m/pos/returns: phiên thu ngân (bearer), khoá pos-return:<id>, thân id đơn gốc + chi nhánh shop, KHÔNG approvalId',
         count($rc) === 1 && $rc[0]['auth'] === 'bearer' && $rc[0]['idem'] === 'pos-return:' . $id(980) && $rc[0]['origOrderId'] === $id(970) && strtoupper((string) $rc[0]['branchCode']) === strtoupper($BR)
         && $rc[0]['approvalId'] === null && $rc[0]['refundMethod'] === 'TM', $rc);
-    $rs = array_values(array_filter(array_slice($ssos(), $n0), static function ($c) { return ($c['sso']['perms'] ?? null) === ['pos:return']; }));
-    check('vé phiên phiếu trả thu hẹp về đúng pos:return (quyền vé thu ngân vốn có), của thu ngân lập phiếu', count($rs) >= 1 && $rs[0]['sso']['wp_user_id'] === $staff, array_slice($ssos(), $n0));
+    // [2026-12-30] phiên phiếu trả mang thêm catalog:read: kế toán trả hàng có quà đọc core.policy.list (thiếu → 403, phiếu chờ mãi)
+    $rs = array_values(array_filter(array_slice($ssos(), $n0), static function ($c) { return ($c['sso']['perms'] ?? null) === ['catalog:read', 'pos:return']; }));
+    check('vé phiên phiếu trả thu hẹp về đúng pos:return + catalog:read (quyền vé thu ngân vốn có), của thu ngân lập phiếu', count($rs) >= 1 && $rs[0]['sso']['wp_user_id'] === $staff, array_slice($ssos(), $n0));
     check('trước khi gửi thường: hỏi yêu cầu trả quá hạn id cố định (chưa có → 404)', count($at('GET', '#/m/pos/return-approvals/' . preg_quote($L::approval_id($id(980)), '#') . '$#')) === 1);
 
     /* ---------------- quá hạn (WP đã duyệt) → kế toán cũng báo quá hạn → xin duyệt ở kế toán ---------------- */

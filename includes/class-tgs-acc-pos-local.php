@@ -81,8 +81,11 @@ final class TGS_Acc_Pos_Local
     const SWEEP_OPTION = 'tgs_acc_bh10_sweep';
     /** Mã lỗi / lý do kế toán coi là tạm thời (kỳ khoá, định khoản lỗi) — NT-BH-140 §5: pending + giãn cách. */
     const TEMP_CODES = ['PERIOD_LOCKED', 'POSTING_FAILED'];
-    /** Quyền phiên thu ngân cho gửi đơn / hỏi ca (TGS_Acc_Ketoan_Session thu hẹp vé về đúng bộ này) — không mở rộng khoá website. */
-    const PERMS_SELL = ['pos:sell'];
+    /** Quyền phiên thu ngân cho gửi đơn / hỏi ca (TGS_Acc_Ketoan_Session thu hẹp vé về đúng bộ này) — không mở rộng khoá website.
+     *  [2026-12-30] Thêm catalog:read (chỉ đọc, vé thu ngân của máy bán vốn có — TGS_POS_React_Shell::ticket_perms): kế toán nhận đơn đọc
+     *  core.policy.list (kiểm lại KM đơn mất mạng, mã bỏ tích Xuất VAT, TK hạch toán của chương trình); thiếu quyền thì kế toán nuốt lỗi,
+     *  đơn WP vào sổ mà không được kiểm như đơn máy bán gửi thẳng (diễn tập UAT với kế toán thật 30/12). */
+    const PERMS_SELL = ['pos:sell', 'catalog:read'];
     /** Loại phiếu quét: bán (BH10) + trả (BH11). */
     const SWEEP_KINDS = ['sale', 'sale_return'];
 
@@ -241,8 +244,10 @@ final class TGS_Acc_Pos_Local
     const RETURNS_PATH = '/api/v1/m/pos/returns';
     const EXCHANGES_PATH = '/api/v1/m/pos/exchanges';
     const APPROVALS_PATH = '/api/v1/m/pos/return-approvals';
-    /** Quyền phiên cho phiếu trả / đổi / yêu cầu trả quá hạn (vé thu ngân vốn có pos:return). */
-    const PERMS_RETURN = ['pos:return'];
+    /** Quyền phiên cho phiếu trả / đổi / yêu cầu trả quá hạn (vé thu ngân vốn có pos:return).
+     *  [2026-12-30] Thêm catalog:read (vé thu ngân vốn có): kế toán trả hàng có quà đọc core.policy.list (return-service, quà vượt suất);
+     *  thiếu thì 403 → dòng hộp thư `pos.return` chờ mãi (403 tính là chưa tới được kế toán) — diễn tập UAT với kế toán thật 30/12. */
+    const PERMS_RETURN = ['pos:return', 'catalog:read'];
 
     /** Id yêu cầu trả quá hạn cầu nối gửi kế toán cho một phiếu WP (cố định → gửi lại không tạo yêu cầu mới). */
     public static function approval_id($return_id)
