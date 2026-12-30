@@ -796,6 +796,8 @@ class TGS_Acc_Cli
     /**
      * Chép chứng từ kho kế toán lập cho chi nhánh của shop (phiếu nhập / xuất kho kho:nk: / kho:xk:, kiểm kê erp:kk:, xuất điều chỉnh, mua hàng
      * mh:) về sổ WP đúng kho (TGS_Acc_Kho_Phieu_Local). Không chép chứng từ WP gửi lên (btsoft:), KHO01 (erp:ck: — kho-transfer-pull), bán.
+     * Cân tồn đầu kỳ (khoi-dau:) không bao giờ chép. Ghép mã hàng mua (mua-hang.ghep-ma:) chỉ chép khi danh mục WP có cả hai mã; thiếu mã →
+     * bỏ, liệt kê ở cuối (mục đối soát).
      * Chỉ shop nguồn local đã nối kế toán. Chạy lại không ghi trùng (khoá pg:0c0d-<md5 docKey>, băm nội dung); chứng từ huỷ → xoá mềm bản sao.
      * Đọc bằng phiên thu ngân ca gần nhất của shop (vé thu hẹp về mua-hang:stock-ledger-read), không dùng khoá website.
      *
@@ -836,9 +838,12 @@ class TGS_Acc_Cli
         if (($assoc['format'] ?? 'table') === 'json') {
             WP_CLI::line((string) wp_json_encode($s, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
         } else {
-            $keys = ['branch', 'from', 'to', 'fetched', 'foreign', 'applied', 'unchanged', 'removed', 'failed'];
+            $keys = ['branch', 'from', 'to', 'fetched', 'foreign', 'opening', 'applied', 'unchanged', 'removed', 'ghep_skipped', 'failed'];
             WP_CLI\Utils\format_items('table', [array_intersect_key($s + array_fill_keys($keys, ''), array_flip($keys))], $keys);
             foreach ((array) ($s['errors'] ?? []) as $e) WP_CLI::warning((string) $e);
+            foreach ((array) ($s['ghep_pending'] ?? []) as $g) {
+                WP_CLI::warning(sprintf('Ghép mã %s (%s): danh mục WP thiếu mã %s — chưa chép', (string) $g['docNo'], (string) $g['docKey'], implode(', ', (array) $g['missing'])));
+            }
         }
         if (isset($s['skipped_reason'])) {
             WP_CLI::warning('Bỏ qua: ' . $s['skipped_reason']);
@@ -846,6 +851,58 @@ class TGS_Acc_Cli
         }
         if (!$s['ok']) WP_CLI::halt(1);
         WP_CLI::success($s['dry'] ? 'Chạy thử xong — chưa ghi gì (thêm --apply để ghi).' : 'Đã chép.');
+    }
+
+    // [2026-12-30 Võ Hoàng] NT-BH-150 — đối soát tồn WP ↔ kế toán theo mã × kho cho shop local (chỉ đọc) (đóng góp)
+    /**
+     * Đối soát tồn WP ↔ kế toán theo mã × kho của shop local (TGS_Acc_Kho_Phieu_Local::stock_gap — cũng chạy hằng đêm sau hai bộ kéo).
+     * Chỉ đọc sổ WP + sổ kho theo mặt hàng của kế toán bằng phiên thu ngân; không sửa gì. Lệch thường do cân tồn đầu kỳ ở kế toán (không chép
+     * về WP), ghép mã chưa chép (danh mục WP thiếu mã), chứng từ chưa định khoản, mã đã gộp ở kế toán. Không có --run: in báo cáo gần nhất.
+     *
+     * ## OPTIONS
+     * --shop=<id>
+     * : Shop.
+     * [--date=<YYYY-MM-DD>]
+     * : Ngày đối soát (tồn tới hết ngày; mặc định hôm nay).
+     * [--run]
+     * : Chạy đối soát ngay (gọi kế toán) rồi in.
+     * [--format=<format>]
+     * : table (mặc định) | json
+     *
+     * ## EXAMPLES
+     *
+     *     wp tgs-acc kho-ton-doi-soat --shop=12
+     *     wp tgs-acc kho-ton-doi-soat --shop=12 --run --date=2026-12-29
+     *
+     * @subcommand kho-ton-doi-soat
+     */
+    public function kho_ton_doi_soat($args, $assoc)
+    {
+        $blog = self::blog_arg($assoc);
+        if (isset($assoc['date']) && !preg_match('/^\d{4}-\d{2}-\d{2}$/', (string) $assoc['date'])) {
+            WP_CLI::error('--date phải dạng YYYY-MM-DD');
+        }
+        if (!class_exists('TGS_Acc_Kho_Phieu_Local')) {
+            WP_CLI::error('Thiếu lớp chép chứng từ kho (TGS_Acc_Kho_Phieu_Local)');
+        }
+        $date = (string) ($assoc['date'] ?? '');
+        $r = !empty($assoc['run'])
+            ? TGS_Acc_Site::in_blog($blog, static function () use ($blog, $date) { return TGS_Acc_Kho_Phieu_Local::stock_gap($blog, $date); })
+            : TGS_Acc_Kho_Phieu_Local::last_gap($blog);
+        if (!$r) WP_CLI::error('Chưa có báo cáo đối soát tồn — chạy với --run');
+        if (($assoc['format'] ?? 'table') === 'json') {
+            WP_CLI::line((string) wp_json_encode($r, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
+        } else {
+            if (isset($r['skipped_reason'])) WP_CLI::error('Bỏ qua: ' . $r['skipped_reason']);
+            WP_CLI::line(sprintf('Ngày %s · chi nhánh %s · %s · %d dòng so · %d lệch%s', (string) $r['date'], (string) $r['branch'],
+                $r['mode'] === 'warehouse' ? 'theo kho ' . implode(', ', (array) $r['warehouses']) : 'cả chi nhánh', (int) $r['compared'], (int) $r['gaps'],
+                isset($r['error']) ? ' · LỖI ' . $r['error'] : ''));
+            if (!empty($r['items'])) WP_CLI\Utils\format_items('table', $r['items'], ['sku', 'warehouse', 'wp', 'ketoan', 'gap']);
+            foreach ((array) ($r['ghep_pending'] ?? []) as $g) {
+                WP_CLI::warning(sprintf('Ghép mã %s (%s): danh mục WP thiếu mã %s — chưa chép', (string) $g['docNo'], (string) $g['docKey'], implode(', ', (array) $g['missing'])));
+            }
+        }
+        if (empty($r['ok'])) WP_CLI::halt(1);
     }
 
     private static function blog_arg($assoc)

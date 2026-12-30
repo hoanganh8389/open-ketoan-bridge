@@ -16,7 +16,13 @@
  *     định → dòng không ghi kho; mã lạ → không ghi kho + nhật ký).
  *   - Bản sao qua TGS_Acc_Ledger_Mirror::apply, entity `ketoan_stock_doc` (nhóm ketoan), khoá pg:0c0d-<md5 docKey>, nguồn pg: → cầu nối không
  *     gửi ngược. Chứng từ sửa (bản số mới, dòng đổi) → ghi đè tại chỗ; huỷ / đảo / không còn dòng ở chi nhánh → xoá mềm bản sao.
- *   - Chưa làm (chờ chốt, NT-BH-150): cân tồn đầu kỳ (khoi-dau:can-ton) và ghép mã hàng mua (mua-hang.ghep-ma) không kéo.
+ *   - [2026-12-30] Cân tồn đầu kỳ (khoi-dau:can-ton) KHÔNG BAO GIỜ chép: WP giữ tồn của chính nó. Kế toán có trả (phòng xa) cũng bỏ, đếm
+ *     `opening`. Lệch tồn WP ↔ kế toán do cân tồn (và mọi nguyên nhân khác) hiện ở đối soát tồn theo mã × kho hằng đêm — stock_gap().
+ *   - [2026-12-30] Ghép mã hàng mua (mua-hang.ghep-ma:<id>-<n>, phiếu điều chỉnh hai chiều: mã cũ −, mã mới + cùng kho): xin thêm nguồn
+ *     `ghep-ma` (opt-in của kế toán). Chỉ chép khi danh mục WP (tgs_catalog_table('product')) có CẢ HAI mã; thiếu mã → bỏ, ghi nhật ký,
+ *     giữ mục đối soát (state ghep_skipped) tới khi chép được. Kế toán cũ chưa có nguồn này (400 VALIDATION) → kéo lại không có nó, nghỉ
+ *     xin 6 giờ (ghep_off_until). Ghép mã KHÔNG gộp mặt hàng ở kế toán (mã cũ vẫn là mặt hàng riêng); gộp / đổi mã ở danh mục (0069) chỉ
+ *     là khung nhìn báo cáo, không sinh dòng kho → không có hai đường chép cho cùng một lần chuyển tồn.
  *
  * Khi nào kéo (như TGS_Acc_Kho_Chuyen_Local): máy bán đọc tồn (tgs_pos_local_pull_stock_docs — cửa sổ 3 ngày, chờ ≤ 3 giây, giãn 15 giây,
  * lỗi nghỉ 2 phút; KHO01 vừa lỗi trong lượt đọc đó thì không gọi thêm), lịch mỗi giờ, đối soát hằng đêm (31 ngày), chép bù bằng
@@ -37,7 +43,17 @@ final class TGS_Acc_Kho_Phieu_Local
     const PERMS = ['mua-hang:stock-ledger-read'];
     const SOURCES = 'kho,kiem-ke,xuat-dieu-chinh,mua-hang';
     /** Tiền tố được chép (khớp NGUON_SO_KHO của kế toán). Khác → bỏ (chống đếm hai lần). */
-    const PREFIXES = ['kho:nk:', 'kho:xk:', 'erp:kk:', 'xuat-dieu-chinh:', 'mh:'];
+    const PREFIXES = ['kho:nk:', 'kho:xk:', 'erp:kk:', 'xuat-dieu-chinh:', 'mh:', 'mua-hang.ghep-ma:'];
+    /** [2026-12-30] Ghép mã hàng mua: nguồn opt-in của kế toán + tiền tố khoá chứng từ. */
+    const GHEP_SOURCE = 'ghep-ma';
+    const GHEP_PREFIX = 'mua-hang.ghep-ma:';
+    const GHEP_OFF = 21600;
+    const GHEP_KEEP = 200;
+    /** [2026-12-30] Cân tồn đầu kỳ: KHÔNG BAO GIỜ chép (WP giữ tồn của mình). */
+    const NEVER = ['khoi-dau:'];
+    /** [2026-12-30] Đối soát tồn theo mã × kho hằng đêm: sổ kho theo mặt hàng (MH24, cùng quyền phiên). */
+    const LEDGER_PATH = '/api/v1/purchase/stock-ledger';
+    const GAP_KEEP = 200;
     const ENTITY = 'ketoan_stock_doc';
     const STATE = 'tgs_acc_kho_phieu_pull';
     const CRON = 'tgs_acc_kho_phieu_pull';
@@ -53,6 +69,7 @@ final class TGS_Acc_Kho_Phieu_Local
     {
         add_action('tgs_pos_local_pull_stock_docs', [__CLASS__, 'on_stock_read'], 11, 2);
         add_action('tgs_pos_local_reconcile_bh10_sweep', [__CLASS__, 'nightly'], 21, 2);
+        add_action('tgs_pos_local_reconcile_bh10_sweep', [__CLASS__, 'stock_gap'], 30, 2);
         add_action(self::CRON, [__CLASS__, 'hourly']);
         add_action('init', static function () {
             if (!wp_next_scheduled(self::CRON)) {
@@ -69,10 +86,25 @@ final class TGS_Acc_Kho_Phieu_Local
 
     public static function allowed($doc_key)
     {
+        if (self::never($doc_key)) return false;
         foreach (self::PREFIXES as $p) {
             if (strpos((string) $doc_key, $p) === 0) return true;
         }
         return false;
+    }
+
+    /** Cân tồn đầu kỳ (khoi-dau:): không bao giờ chép. */
+    public static function never($doc_key)
+    {
+        foreach (self::NEVER as $p) {
+            if (strpos((string) $doc_key, $p) === 0) return true;
+        }
+        return false;
+    }
+
+    public static function is_ghep($doc_key)
+    {
+        return strpos((string) $doc_key, self::GHEP_PREFIX) === 0;
     }
 
     private static function branch_of($blog)
@@ -146,7 +178,8 @@ final class TGS_Acc_Kho_Phieu_Local
     public static function pull($blog_id, array $o = [])
     {
         $blog = (int) $blog_id;
-        $sum = ['blog' => $blog, 'ok' => false, 'dry' => !empty($o['dry']), 'fetched' => 0, 'foreign' => 0, 'applied' => 0, 'unchanged' => 0, 'removed' => 0, 'failed' => 0, 'errors' => []];
+        $sum = ['blog' => $blog, 'ok' => false, 'dry' => !empty($o['dry']), 'fetched' => 0, 'foreign' => 0, 'opening' => 0, 'applied' => 0, 'unchanged' => 0, 'removed' => 0,
+            'ghep_skipped' => 0, 'failed' => 0, 'errors' => []];
         $why = self::not_ready($blog);
         if ($why !== '') return $sum + ['skipped_reason' => $why];
         $branch = self::branch_of($blog);
@@ -171,13 +204,29 @@ final class TGS_Acc_Kho_Phieu_Local
             }
         }
         $zones = class_exists('TGS_Acc_Trade_Mapper') ? TGS_Acc_Trade_Mapper::zones($blog) : [];
+        $skipped = [];
+        $mirrored_ghep = [];
         foreach ($rows as $d) {
             if (!is_array($d)) continue;
             $sum['fetched']++;
             $key = trim((string) ($d['docKey'] ?? ''));
+            if (self::never($key)) {
+                $sum['opening']++; // cân tồn đầu kỳ: WP giữ tồn của mình, lệch hiện ở đối soát tồn
+                continue;
+            }
             if ($key === '' || !self::allowed($key)) {
                 $sum['foreign']++; // tiền tố không thuộc lớp này (btsoft:, erp:ck:, phieu-ban:…): đã có đường khác → không chép
                 continue;
+            }
+            if (self::is_ghep($key)) {
+                $miss = self::ghep_missing($blog, $d, $branch);
+                if ($miss) {
+                    $sum['ghep_skipped']++;
+                    $skipped[$key] = ['docKey' => $key, 'docNo' => (string) ($d['docNo'] ?? ''), 'docDate' => substr((string) ($d['docDate'] ?? ''), 0, 10), 'missing' => $miss];
+                    error_log(sprintf('[tgs_acc_kho_phieu] site %d ghép mã %s: danh mục WP thiếu mã %s — không chép, chờ đối soát', $blog, (string) ($d['docNo'] ?? $key), implode(', ', $miss)));
+                    continue;
+                }
+                $mirrored_ghep[] = $key;
             }
             $r = self::apply_one($blog, $d, $zones, $branch, !empty($o['dry']));
             if (is_wp_error($r)) {
@@ -188,7 +237,65 @@ final class TGS_Acc_Kho_Phieu_Local
             $sum[$r]++;
         }
         $sum['ok'] = $sum['failed'] === 0;
+        if (empty($o['dry'])) self::keep_skipped($blog, $skipped, $mirrored_ghep);
+        $sum['ghep_pending'] = array_values($skipped);
         return self::finish($blog, $sum);
+    }
+
+    /**
+     * Ghép mã: mã (của chi nhánh) mà danh mục WP không có. [] = đủ cả hai mã → chép được. Chứng từ không còn dòng (huỷ / chờ duyệt) → []
+     * (để apply_one xoá bản sao nếu có).
+     */
+    public static function ghep_missing($blog, array $d, $branch)
+    {
+        $branch = strtoupper(trim((string) $branch));
+        $skus = [];
+        foreach ((array) ($d['lines'] ?? []) as $l) {
+            if (!is_array($l) || abs((float) ($l['qty'] ?? 0)) <= 0.00001) continue;
+            if ($branch !== '' && strtoupper(trim((string) ($l['branchCode'] ?? $branch))) !== $branch) continue;
+            $s = trim((string) ($l['sku'] ?? ''));
+            if ($s !== '') $skus[$s] = true;
+        }
+        if (!$skus || (string) ($d['status'] ?? '') !== 'posted') return [];
+        $known = self::known_skus($blog, array_keys($skus));
+        return array_values(array_diff(array_keys($skus), $known));
+    }
+
+    /** Mã có trong danh mục hàng WP của shop (tgs_catalog_table('product') — bảng của blog hoặc bảng mạng theo cờ; dòng xoá mềm vẫn tính). */
+    public static function known_skus($blog, array $skus)
+    {
+        global $wpdb;
+        $skus = array_values(array_unique(array_filter(array_map('strval', $skus))));
+        if (!$skus) return [];
+        $t = function_exists('tgs_catalog_table') ? (string) tgs_catalog_table('product', (int) $blog)
+            : (defined('TGS_TABLE_GLOBAL_PRODUCT_NAME') ? TGS_TABLE_GLOBAL_PRODUCT_NAME : $wpdb->base_prefix . 'global_product_name');
+        if ($t === '' || $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $t)) !== $t) return [];
+        $ph = implode(',', array_fill(0, count($skus), '%s'));
+        // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+        return array_map('strval', (array) $wpdb->get_col($wpdb->prepare("SELECT DISTINCT global_product_sku FROM `{$t}` WHERE global_product_sku IN ({$ph})", $skus)));
+    }
+
+    /** Mục đối soát ghép mã chưa chép: thêm / làm mới mục bỏ lượt này, xoá mục đã chép được; giữ tối đa GHEP_KEEP mục mới nhất. */
+    private static function keep_skipped($blog, array $skipped, array $done)
+    {
+        $st = self::state($blog);
+        $list = is_array($st['ghep_skipped'] ?? null) ? $st['ghep_skipped'] : [];
+        foreach ($done as $k) unset($list[$k]);
+        $at = gmdate('Y-m-d\TH:i:s\Z');
+        foreach ($skipped as $k => $row) {
+            $list[$k] = $row + ['first_at' => (string) ($list[$k]['first_at'] ?? $at), 'at' => $at];
+        }
+        if (!$list && !isset($st['ghep_skipped'])) return;
+        uasort($list, static function ($a, $b) { return strcmp((string) ($b['at'] ?? ''), (string) ($a['at'] ?? '')); });
+        $st['ghep_skipped'] = array_slice($list, 0, self::GHEP_KEEP, true);
+        self::save_state($blog, $st);
+    }
+
+    /** Danh sách ghép mã đang chờ (danh mục WP thiếu mã) — mục đối soát. */
+    public static function ghep_pending($blog)
+    {
+        $l = self::state($blog)['ghep_skipped'] ?? [];
+        return is_array($l) ? array_values($l) : [];
     }
 
     /** Sổ kho theo chứng từ của chi nhánh bằng phiên thu ngân (mua-hang:stock-ledger-read). @return array|WP_Error */
@@ -198,10 +305,20 @@ final class TGS_Acc_Kho_Phieu_Local
         if ($user <= 0) return new WP_Error('KETOAN_SESSION_NO_USER', 'Không có thu ngân để đổi phiên', ['status' => 0]);
         $keep = TGS_Acc_Api_Client::$request_timeout;
         TGS_Acc_Api_Client::$request_timeout = $quick ? self::QUICK_TIMEOUT : self::SLOW_TIMEOUT;
-        try {
-            $res = TGS_Acc_Ketoan_Session::call($blog, $user, self::PERMS, static function (TGS_Acc_Api_Client $c, $sess_branch) use ($branch, $from, $to) {
-                return $c->with_headers(['X-Branch' => $sess_branch ?: $branch])->get(self::PATH, ['branchCodes' => $branch, 'from' => $from, 'to' => $to, 'sources' => self::SOURCES]);
+        $ghep = time() >= (int) (self::state($blog)['ghep_off_until'] ?? 0);
+        $get = static function ($sources) use ($blog, $user, $branch, $from, $to) {
+            return TGS_Acc_Ketoan_Session::call($blog, $user, self::PERMS, static function (TGS_Acc_Api_Client $c, $sess_branch) use ($branch, $from, $to, $sources) {
+                return $c->with_headers(['X-Branch' => $sess_branch ?: $branch])->get(self::PATH, ['branchCodes' => $branch, 'from' => $from, 'to' => $to, 'sources' => $sources]);
             }, false);
+        };
+        try {
+            $res = $get(self::SOURCES . ($ghep ? ',' . self::GHEP_SOURCE : ''));
+            $d = is_wp_error($res) ? $res->get_error_data() : null;
+            if ($ghep && is_array($d) && (int) ($d['status'] ?? 0) === 400) {
+                // Kế toán chưa có nguồn ghép mã (bản cũ — sources là danh sách đóng): nghỉ xin 6 giờ, kéo lại bốn nguồn như trước.
+                self::save_state($blog, ['ghep_off_until' => time() + self::GHEP_OFF] + self::state($blog));
+                $res = $get(self::SOURCES);
+            }
         } finally {
             TGS_Acc_Api_Client::$request_timeout = $keep;
         }
@@ -352,6 +469,154 @@ final class TGS_Acc_Kho_Phieu_Local
             $out[(string) $r->global_product_sku] = $r;
         }
         return $out;
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Đối soát tồn theo mã × kho (hằng đêm)                               */
+    /* ------------------------------------------------------------------ */
+
+    /**
+     * [2026-12-30 Võ Hoàng] Đối soát tồn WP ↔ kế toán theo MÃ × KHO cho shop local (chỉ đọc, chỉ báo — không sửa sổ) (đóng góp).
+     * Chạy sau hai bộ kéo của đêm (móc tgs_pos_local_reconcile_bh10_sweep, ưu tiên 30). Đối soát có sẵn TGS_Acc_Reconcile dùng khoá website +
+     * chứng từ btsoft: và chỉ theo mã (không theo kho) → không hợp shop local; lớp này dùng PHIÊN thu ngân (mua-hang:stock-ledger-read) đọc
+     * sổ kho theo mặt hàng (GET /api/v1/purchase/stock-ledger, tồn cuối tới hết ngày đối soát).
+     *
+     *   - Shop nhiều kho (bảng phân kho đã chép từ kế toán + biết kho bán của shop): mỗi kho một lượt gọi warehouseCodes=<kho>; tồn WP của kho
+     *     = dòng ghi đúng kho (dòng không ghi kho tính vào kho bán) + chuyển kho mạng theo phân kho.
+     *   - Còn lại (một kho / chưa biết kho bán): cả chi nhánh một lượt; tồn WP = mọi dòng.
+     *   - Tồn WP: phiếu đã duyệt, chưa xoá, dòng loại 1 / 3 cộng, 2 trừ, 21 theo dấu (công thức tồn của tgs_pos), lập tới hết ngày; chuyển kho
+     *     mạng (TGS_Global_Transfer::movements_sql) tới hết ngày.
+     *   - Lệch = WP − kế toán, khác 0 → một mục (mã, kho, WP, kế toán, lệch). Nguyên nhân thường gặp: cân tồn đầu kỳ ở kế toán (không chép về
+     *     WP — chốt NT-BH-150), ghép mã chưa chép (danh mục WP thiếu mã), chứng từ chưa định khoản, mã đã gộp ở kế toán (kế toán báo dưới mã
+     *     đích của chuỗi gộp — khung nhìn 0069; WP còn mã cũ).
+     * Lưu: state[stock_gap] = {date, at, ok, mode, warehouses, compared, gaps, items[≤200], ghep_pending, error?}; lệch → error_log một dòng.
+     * $o (bài kiểm): user, ledger (callable(warehouse|null) → [sku => qty] thay lượt gọi kế toán).
+     */
+    public static function stock_gap($blog_id = 0, $date = '', array $o = [])
+    {
+        $blog = (int) $blog_id ?: (int) get_current_blog_id();
+        $why = self::not_ready($blog);
+        if ($why !== '') return ['ok' => false, 'skipped_reason' => $why];
+        $date = is_string($date) && preg_match('/^\d{4}-\d{2}-\d{2}$/', $date) ? $date : current_time('Y-m-d');
+        $branch = self::branch_of($blog);
+        $zones = class_exists('TGS_Acc_Trade_Mapper') ? array_values(TGS_Acc_Trade_Mapper::zones($blog)) : [];
+        $sale = '';
+        if ((int) get_current_blog_id() === $blog && class_exists('TGS_POS_Doc_Lap_Rest') && method_exists('TGS_POS_Doc_Lap_Rest', 'sale_warehouse')) {
+            $sale = trim((string) TGS_POS_Doc_Lap_Rest::sale_warehouse());
+        }
+        $by_wh = $sale !== '' && count($zones) > 1 && in_array(strtoupper($sale), array_map('strtoupper', $zones), true);
+        $whs = $by_wh ? $zones : [null];
+        $rep = ['date' => $date, 'at' => gmdate('Y-m-d\TH:i:s\Z'), 'ok' => false, 'branch' => $branch, 'mode' => $by_wh ? 'warehouse' : 'branch',
+            'warehouses' => $by_wh ? $zones : [], 'compared' => 0, 'gaps' => 0, 'items' => []];
+        $wp = self::wp_stock_by_zone($blog, $date, $by_wh ? $sale : null);
+        $items = [];
+        foreach ($whs as $wh) {
+            $kt = isset($o['ledger']) && is_callable($o['ledger']) ? call_user_func($o['ledger'], $wh) : self::ketoan_stock($blog, $branch, $wh, $date, (int) ($o['user'] ?? 0));
+            if (is_wp_error($kt)) {
+                $d = $kt->get_error_data();
+                $rep['error'] = $kt->get_error_code() . (is_array($d) && !empty($d['status']) ? ' HTTP ' . (int) $d['status'] : '') . ($wh !== null ? ' (kho ' . $wh . ')' : '');
+                error_log(sprintf('[tgs_acc_kho_phieu] site %d đối soát tồn %s: %s', $blog, $date, $rep['error']));
+                return self::save_gap($blog, $rep);
+            }
+            $key = $wh === null ? '' : strtoupper($wh);
+            $mine = $wp[$key] ?? [];
+            foreach (array_unique(array_merge(array_keys($mine), array_keys((array) $kt))) as $sku) {
+                $sku = (string) $sku;
+                $a = round((float) ($mine[$sku] ?? 0), 4);
+                $b = round((float) ($kt[$sku] ?? 0), 4);
+                $rep['compared']++;
+                if (abs($a - $b) > 0.0001) $items[] = ['sku' => $sku, 'warehouse' => $wh === null ? '' : (string) $wh, 'wp' => $a, 'ketoan' => $b, 'gap' => round($a - $b, 4)];
+            }
+        }
+        usort($items, static function ($x, $y) { return abs($y['gap']) <=> abs($x['gap']) ?: strcmp($x['sku'] . $x['warehouse'], $y['sku'] . $y['warehouse']); });
+        $rep['gaps'] = count($items);
+        $rep['items'] = array_slice($items, 0, self::GAP_KEEP);
+        $rep['ok'] = true;
+        if ($items) {
+            error_log(sprintf('[tgs_acc_kho_phieu] site %d đối soát tồn %s: %d dòng mã × kho lệch WP ↔ kế toán (vd %s)', $blog, $date, count($items),
+                implode(', ', array_map(static function ($i) { return $i['sku'] . ($i['warehouse'] !== '' ? '@' . $i['warehouse'] : '') . ' ' . $i['gap']; }, array_slice($items, 0, 3)))));
+        }
+        return self::save_gap($blog, $rep);
+    }
+
+    private static function save_gap($blog, array $rep)
+    {
+        $rep['ghep_pending'] = self::ghep_pending($blog);
+        $st = self::state($blog);
+        $st['stock_gap'] = $rep;
+        self::save_state($blog, $st);
+        return $rep;
+    }
+
+    /** Tồn kế toán theo mã (tồn cuối tới hết $date) của chi nhánh, một kho hoặc cả chi nhánh. @return array<string, float>|WP_Error */
+    private static function ketoan_stock($blog, $branch, $wh, $date, $user)
+    {
+        $user = $user > 0 ? $user : (class_exists('TGS_Acc_Pos_Local') ? (int) TGS_Acc_Pos_Local::last_shift_cashier($blog) : 0);
+        if ($user <= 0) return new WP_Error('KETOAN_SESSION_NO_USER', 'Không có thu ngân để đổi phiên', ['status' => 0]);
+        $q = ['from' => $date, 'to' => $date, 'branchCodes' => $branch] + ($wh !== null ? ['warehouseCodes' => (string) $wh] : []);
+        $keep = TGS_Acc_Api_Client::$request_timeout;
+        TGS_Acc_Api_Client::$request_timeout = self::SLOW_TIMEOUT;
+        try {
+            $res = TGS_Acc_Ketoan_Session::call($blog, $user, self::PERMS, static function (TGS_Acc_Api_Client $c, $sess_branch) use ($branch, $q) {
+                return $c->with_headers(['X-Branch' => $sess_branch ?: $branch])->get(self::LEDGER_PATH, $q);
+            }, false);
+        } finally {
+            TGS_Acc_Api_Client::$request_timeout = $keep;
+        }
+        if (is_wp_error($res)) return $res;
+        $out = [];
+        foreach ((array) ($res['data']['rows'] ?? []) as $r) {
+            if (!is_array($r) || trim((string) ($r['sku'] ?? '')) === '') continue;
+            $out[trim((string) $r['sku'])] = (float) ($r['closeQty'] ?? 0);
+        }
+        return $out;
+    }
+
+    /**
+     * Tồn sổ WP theo [KHO viết hoa => [mã => SL]] tới hết $date. $sale null → gom cả shop dưới khoá ''; có → dòng không ghi kho vào kho bán.
+     * Công thức như TGS_POS_Doc_Lap_Rest::stock_rows (phiếu đã duyệt, chưa xoá, dòng 1 / 3 cộng, 2 trừ, 21 theo dấu) + chuyển kho mạng.
+     */
+    public static function wp_stock_by_zone($blog, $date, $sale = null)
+    {
+        global $wpdb;
+        $p = $wpdb->get_blog_prefix((int) $blog);
+        $end = gmdate('Y-m-d', strtotime($date . ' +1 day')) . ' 00:00:00';
+        $out = [];
+        $put = static function ($zone, $sku, $q) use (&$out, $sale) {
+            $z = $sale === null ? '' : strtoupper(trim((string) $zone) !== '' ? trim((string) $zone) : (string) $sale);
+            $sku = trim((string) $sku);
+            if ($sku === '') return;
+            $out[$z][$sku] = ($out[$z][$sku] ?? 0.0) + (float) $q;
+        };
+        if ($wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $p . 'local_ledger_item')) === $p . 'local_ledger_item') {
+            // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+            $rows = (array) $wpdb->get_results($wpdb->prepare("SELECT li.local_product_sku AS sku, COALESCE(li.local_ledger_item_warehouse_zone, '') AS z,
+                    SUM(CASE WHEN li.local_ledger_item_type IN (1, 3) THEN li.quantity WHEN li.local_ledger_item_type = 2 THEN -li.quantity
+                             WHEN li.local_ledger_item_type = 21 THEN li.quantity ELSE 0 END) AS q
+                  FROM `{$p}local_ledger_item` li JOIN `{$p}local_ledger` l ON l.local_ledger_id = li.local_ledger_id
+                 WHERE l.local_ledger_approver_status = 1 AND (l.is_deleted = 0 OR l.is_deleted IS NULL) AND (li.is_deleted = 0 OR li.is_deleted IS NULL)
+                   AND li.local_ledger_item_type IN (1, 2, 3, 21) AND l.created_at < %s
+                 GROUP BY li.local_product_sku, z", $end));
+            foreach ($rows as $r) $put($r->z, $r->sku, $r->q);
+        }
+        if (class_exists('TGS_Global_Transfer') && method_exists('TGS_Global_Transfer', 'movements_sql')) {
+            // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
+            foreach ((array) $wpdb->get_results($wpdb->prepare('SELECT m.sku, COALESCE(m.zone, \'\') AS z, SUM(m.qty) AS q FROM (' . TGS_Global_Transfer::movements_sql((int) $blog)
+                . ') m WHERE m.move_date <= %s GROUP BY m.sku, z', $date)) as $r) {
+                $put($r->z, $r->sku, $r->q);
+            }
+        }
+        foreach ($out as $z => $m) {
+            $out[$z] = array_filter($m, static function ($q) { return abs($q) > 0.00001; });
+        }
+        return $out;
+    }
+
+    /** Báo cáo đối soát tồn gần nhất (đọc). */
+    public static function last_gap($blog)
+    {
+        $r = self::state($blog)['stock_gap'] ?? null;
+        return is_array($r) ? $r : null;
     }
 
     /* ------------------------------------------------------------------ */
