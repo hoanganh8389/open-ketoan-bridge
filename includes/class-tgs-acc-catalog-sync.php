@@ -72,6 +72,11 @@ class TGS_Acc_Catalog_Sync
     const SYNC_TAX = false;
 
     const DIRTY = 'tgs_acc_catalog_sync_dirty'; // site option: có báo đổi trong lúc đang kéo → kéo thêm lượt nữa
+    /**
+     * [2026-12-30] G9b — site option: mã chi nhánh → thời điểm (unix) lượt kéo danh mục THÀNH CÔNG (không chạy thử) đầu tiên thấy chi nhánh
+     * đó ở kế toán (feed/meta: knownBranches hoặc gán bảng giá). site_linked() dùng để trả lời "site này đã kéo xong danh mục chưa".
+     */
+    const BRANCHES_SEEN = 'tgs_acc_catalog_branches_seen';
 
     /** Bảng danh mục hàng — mọi AJAX ghi vào đây bị chặn khi danh mục lấy từ kế toán. */
     const CATALOG_TABLES = [
@@ -105,6 +110,8 @@ class TGS_Acc_Catalog_Sync
     private $erp_groups = [];
     /** @var array|null mã bảng giá → id */
     private $lists = null;
+    /** @var array<string,bool> mã chi nhánh kế toán báo trong lượt kéo (knownBranches + gán bảng giá) */
+    private $branches_seen = [];
     /** @var TGS_Acc_Master_Gate|null cổng kiểm dữ liệu chủ (G4a) của lượt kéo */
     private $gate = null;
 
@@ -121,6 +128,8 @@ class TGS_Acc_Catalog_Sync
         add_action('rest_api_init', [__CLASS__, 'routes']);
         // [2026-11-24 02:40 AM Johnny Chu - Chu Hoàng Anh] SW3 — khoá / nguồn theo TỪNG BLOG (tsm tgs_catalog_source, D001-19; chủ chốt 24/11: blog đã nối → mặc định ketoan).
         add_filter('tgs_okt_connected', [__CLASS__, 'connected'], 10, 2);
+        // [2026-12-30] G9b — tgs_pos hỏi trước khi ghi dấu "đã từng nối kế toán": bắt tay kế toán được VÀ đã kéo xong danh mục cho site này.
+        add_filter('tgs_pos_ketoan_site_linked', [__CLASS__, 'site_linked'], 10, 2);
         if (!self::enabled()) {
             add_action('init', static function () {
                 wp_clear_scheduled_hook(self::CRON);
@@ -152,6 +161,37 @@ class TGS_Acc_Catalog_Sync
         $blog_id = (int) $blog_id ?: (int) get_current_blog_id();
         // [2026-11-25 08:20 AM Johnny Chu - Chu Hoàng Anh] SW2-1 — trả lời bằng bốn điều kiện thật (có khoá · kế toán trả lời · biết tenant · không trùng tenant), không chỉ "có khoá".
         return (bool) $connected || ($blog_id > 0 && TGS_Acc_Connection::connected($blog_id));
+    }
+
+    // [2026-12-30] G9b (phiếu UAT 8.2) — dấu "đã từng nối" chỉ ghi khi site THẬT SỰ đã nối, không chỉ vì có địa chỉ + khoá (khoá chung của
+    // mạng làm mọi site "có khoá" → shop mới vừa mở /pos/ đã bị ghi dấu, chặn 8.1 không bao giờ bật).
+    /**
+     * Filter `tgs_pos_ketoan_site_linked` (tgs_pos gọi khi shop CHƯA có dấu): true khi cả ba đạt, rẻ trước, gọi mạng sau cùng:
+     *   1. site có mã chi nhánh (TGS_Acc_Source::branch_of_blog — khai tay hoặc Cấu hình phân cấp);
+     *   2. đã kéo xong danh mục cho site đó: một lượt kéo thành công (không chạy thử) đã thấy chi nhánh của site ở kế toán (pulled_for);
+     *   3. bắt tay kế toán được bằng khoá của chính site (TGS_Acc_Connection::connected — 4 điều kiện, đệm 60 giây).
+     */
+    public static function site_linked($linked, $blog_id = 0)
+    {
+        if ($linked) {
+            return true;
+        }
+        $blog_id = (int) $blog_id;
+        if ($blog_id <= 0 || !self::pulled_for($blog_id)) {
+            return false;
+        }
+        return class_exists('TGS_Acc_Connection') && TGS_Acc_Connection::connected($blog_id);
+    }
+
+    /** Đã có lượt kéo danh mục thành công thấy chi nhánh của site này ở kế toán? Không gọi mạng. */
+    public static function pulled_for($blog_id)
+    {
+        $code = class_exists('TGS_Acc_Source') ? (string) TGS_Acc_Source::branch_of_blog((int) $blog_id) : '';
+        if ($code === '') {
+            return false;
+        }
+        $seen = (array) get_site_option(self::BRANCHES_SEEN, []);
+        return isset($seen[$code]);
     }
 
     /** Nguồn mặc định của blog khi admin chưa chọn: blog đã nối + đọc bảng mạng được kéo về → ketoan. */
@@ -383,6 +423,14 @@ class TGS_Acc_Catalog_Sync
         ];
         if (!$this->dry) {
             update_site_option(self::LAST, $out);
+            // G9b — lượt kéo thành công: nhớ chi nhánh kế toán đã báo (giữ thời điểm thấy lần đầu, không ghi khi không đổi)
+            if ($this->branches_seen) {
+                $seen = (array) get_site_option(self::BRANCHES_SEEN, []);
+                $add = array_diff_key($this->branches_seen, $seen);
+                if ($add) {
+                    update_site_option(self::BRANCHES_SEEN, $seen + array_fill_keys(array_keys($add), time()));
+                }
+            }
             // Có báo đổi trong lúc vừa kéo → kéo thêm một lượt (theo con trỏ, nhanh).
             if (get_site_option(self::DIRTY) && empty($o['_again'])) {
                 (new self())->sync(['api' => $api, '_again' => true]);
@@ -515,6 +563,12 @@ class TGS_Acc_Catalog_Sync
         $by_branch = [];
         foreach ($assign as $a) {
             $by_branch[(string) ($a['branchCode'] ?? '')] = (string) ($a['priceListCode'] ?? '');
+        }
+        // G9b — chi nhánh kế toán báo trong lượt này (ghi ở cuối sync() nếu lượt thành công, không chạy thử)
+        foreach (array_merge(array_keys($by_branch), $known === null ? [] : array_map('strval', $known)) as $code) {
+            if ((string) $code !== '') {
+                $this->branches_seen[(string) $code] = true;
+            }
         }
         $T = self::t('global_htsoft_price_list_blog');
         $have = [];
