@@ -193,7 +193,8 @@ try {
     // chỉ lỗi nghiệp vụ tạm (POS_CODE_TAKEN, POSTING_FAILED) mới tính lần thử (retry).
     check('một lượt: 3 gửi được (mới / trùng / chờ duyệt), 4 lỗi hẳn, 2 lỗi tạm tính lần thử, 5 chờ kế toán (không tính lần thử)',
         $r['sent'] === 3 && $r['dead'] === 4 && $r['retry'] === 2 && $r['waiting'] === 5, wp_json_encode($r));
-    check('cả lượt dùng MỘT phiên pos:sell của thu ngân ghi đơn (đệm), không khoá API', count($ssos()) === $n0 + 1 && $ssos()[$n0]['sso']['perms'] === ['pos:sell']
+    // [2026-12-30] phiên thu ngân gửi đơn mang thêm catalog:read (kế toán đọc core.policy.list khi nhận đơn) — vé thu ngân vốn có
+    check('cả lượt dùng MỘT phiên pos:sell + catalog:read của thu ngân ghi đơn (đệm), không khoá API', count($ssos()) === $n0 + 1 && $ssos()[$n0]['sso']['perms'] === ['catalog:read', 'pos:sell']
         && $ssos()[$n0]['sso']['wp_user_id'] === $staff);
     $rc = json_decode((string) $row('ok')['receipt'], true);
     check('biên nhận: orderCode = số WP (kế toán nhận nguyên số), outcome posted, không tiền / khách', $row('ok')['status'] === 'sent' && $rc['orderCode'] === $orders['ok']['code']
@@ -409,7 +410,7 @@ try {
     $r = $L::shift_open(false, $SITE, 'local', 'ketoan');
     $ls = array_slice($ssos(), $n_sso);
     check('người đổi nguồn không lấy được vé ở shop → hỏi bằng thu ngân ca gần nhất (kế toán không có ca → false)', $r === false && $ls && end($ls)['sso']['wp_user_id'] === $staff
-        && end($ls)['sso']['perms'] === ['pos:sell'], wp_json_encode($ls));
+        && end($ls)['sso']['perms'] === ['catalog:read', 'pos:sell'], wp_json_encode($ls));
     check('hỏi ca không thêm cảnh báo "đơn chưa gửi" cho người đổi nguồn', !isset($SS::warnings()[$SITE . ':' . $outsider]) || isset($warn0[$SITE . ':' . $outsider]));
     wp_set_current_user(0);
     check('không có người dùng hiện tại (cron / CLI) → cũng hỏi bằng thu ngân ca gần nhất', $L::shift_open(false, $SITE, 'local', 'ketoan') === false);
