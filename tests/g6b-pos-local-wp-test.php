@@ -189,7 +189,10 @@ try {
     $n0 = count($ssos());
     $due();
     $r = $O::run();
-    check('một lượt: 3 gửi được (mới / trùng / chờ duyệt), 4 lỗi hẳn, 7 lỗi tạm', $r['sent'] === 3 && $r['dead'] === 4 && $r['retry'] === 7, wp_json_encode($r));
+    // [2026-12-30] tgs_pos (chốt 24/12): chưa tới được kế toán (5xx / 401 / 403 / quá giờ / trả HTML) và kỳ khoá → CHỜ (waiting), không tính lần thử;
+    // chỉ lỗi nghiệp vụ tạm (POS_CODE_TAKEN, POSTING_FAILED) mới tính lần thử (retry).
+    check('một lượt: 3 gửi được (mới / trùng / chờ duyệt), 4 lỗi hẳn, 2 lỗi tạm tính lần thử, 5 chờ kế toán (không tính lần thử)',
+        $r['sent'] === 3 && $r['dead'] === 4 && $r['retry'] === 2 && $r['waiting'] === 5, wp_json_encode($r));
     check('cả lượt dùng MỘT phiên pos:sell của thu ngân ghi đơn (đệm), không khoá API', count($ssos()) === $n0 + 1 && $ssos()[$n0]['sso']['perms'] === ['pos:sell']
         && $ssos()[$n0]['sso']['wp_user_id'] === $staff);
     $rc = json_decode((string) $row('ok')['receipt'], true);
@@ -203,16 +206,21 @@ try {
         $x = $row($m);
         check("$m → dead, ghi $needle", $x['status'] === 'dead' && strpos((string) $x['last_error'], $needle) === 0 && strpos((string) $x['last_error'], 'Nguyễn') === false, (string) $x['last_error']);
     }
-    foreach (['taken' => 'POS_CODE_TAKEN', 'period' => 'PERIOD_LOCKED', 'posting' => 'POSTING_FAILED', 'e503' => 'HTTP 503', 'html' => 'ketoan_bad_response', 'auth' => 'HTTP 403', 'slow' => 'không tới được'] as $m => $needle) {
+    foreach (['taken' => 'POS_CODE_TAKEN', 'posting' => 'POSTING_FAILED'] as $m => $needle) {
         $x = $row($m);
         check("$m → lỗi tạm (pending, lần thử 1, ghi $needle)", $x['status'] === 'pending' && (int) $x['attempts'] === 1 && strpos((string) $x['last_error'], $needle) !== false, (string) $x['last_error']);
+    }
+    foreach (['period' => 'PERIOD_LOCKED', 'e503' => 'HTTP 503', 'html' => 'ketoan_bad_response', 'auth' => 'HTTP 403', 'slow' => 'không tới được'] as $m => $needle) {
+        $x = $row($m);
+        check("$m → chờ kế toán (pending, lần thử 0, lần chờ 1, ghi $needle)", $x['status'] === 'pending' && (int) $x['attempts'] === 0 && (int) $x['waits'] === 1
+            && strpos((string) $x['last_error'], $needle) !== false, (string) $x['last_error'] . ' attempts=' . $x['attempts'] . ' waits=' . $x['waits']);
     }
     $posts = array_values(array_filter($calls(), static function ($c) { return $c['m'] === 'POST' && $c['path'] === '/api/v1/m/pos/orders'; }));
     $p1 = current(array_filter($posts, static function ($c) use ($orders) { return $c['id'] === $orders['ok']['id']; }));
     $draft1 = json_decode((string) $row('ok')['payload'], true)['draft'];
     check('thân gửi = payload.draft nguyên vẹn + codeSource "wp"; Idempotency-Key pos-order:<id>, X-Branch; xác thực bằng phiên (Bearer)', $p1
         && $p1['codeSource'] === 'wp' && $p1['reservedCode'] === $orders['ok']['code'] && $p1['offlineCreatedAt'] === $orders['ok']['createdAt']
-        && $p1['keys'] === array_merge(array_keys($draft1), ['codeSource']) && $p1['idem'] === 'pos-order:' . $orders['ok']['id']
+        && $p1['keys'] === array_values(array_unique(array_merge(array_keys($draft1), ['codeSource']))) // nháp hộp thư đã mang codeSource 'wp' (tgs_pos f7191815) && $p1['idem'] === 'pos-order:' . $orders['ok']['id']
         && strtoupper($p1['branch']) === strtoupper((string) $p1['branchCode']) && $p1['auth'] === 'bearer', wp_json_encode($p1));
     check("mỗi đơn gửi đúng một lần trong lượt", count($posts) === $N && count(array_unique(array_column($posts, 'idem'))) === $N);
 
