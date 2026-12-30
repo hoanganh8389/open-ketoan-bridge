@@ -792,6 +792,62 @@ class TGS_Acc_Cli
         WP_CLI::success($s['dry'] ? 'Chạy thử xong — chưa ghi gì (thêm --apply để ghi).' : 'Đã chép.');
     }
 
+    // [2026-12-30 Võ Hoàng] NT-BH-150 — chép chứng từ kho kế toán lập về sổ shop local đúng kho; chép bù lịch sử (đóng góp)
+    /**
+     * Chép chứng từ kho kế toán lập cho chi nhánh của shop (phiếu nhập / xuất kho kho:nk: / kho:xk:, kiểm kê erp:kk:, xuất điều chỉnh, mua hàng
+     * mh:) về sổ WP đúng kho (TGS_Acc_Kho_Phieu_Local). Không chép chứng từ WP gửi lên (btsoft:), KHO01 (erp:ck: — kho-transfer-pull), bán.
+     * Chỉ shop nguồn local đã nối kế toán. Chạy lại không ghi trùng (khoá pg:0c0d-<md5 docKey>, băm nội dung); chứng từ huỷ → xoá mềm bản sao.
+     * Đọc bằng phiên thu ngân ca gần nhất của shop (vé thu hẹp về mua-hang:stock-ledger-read), không dùng khoá website.
+     *
+     * ## OPTIONS
+     * --shop=<id>
+     * : Shop.
+     * [--from=<YYYY-MM-DD>]
+     * : Từ ngày chứng từ (mặc định 3 ngày trước --to; xa nhất 366 ngày).
+     * [--to=<YYYY-MM-DD>]
+     * : Tới ngày chứng từ (mặc định hôm nay).
+     * [--apply]
+     * : Ghi thật. Không có cờ này: chạy thử, chỉ đếm số chứng từ sẽ ghi / không đổi / xoá mềm.
+     * [--format=<format>]
+     * : table (mặc định) | json
+     *
+     * ## EXAMPLES
+     *
+     *     wp tgs-acc kho-phieu-pull --shop=12 --from=2026-12-01
+     *     wp tgs-acc kho-phieu-pull --shop=12 --from=2026-12-01 --apply
+     *
+     * @subcommand kho-phieu-pull
+     */
+    public function kho_phieu_pull($args, $assoc)
+    {
+        $blog = self::blog_arg($assoc);
+        foreach (['from', 'to'] as $k) {
+            if (isset($assoc[$k]) && !preg_match('/^\d{4}-\d{2}-\d{2}$/', (string) $assoc[$k])) {
+                WP_CLI::error("--{$k} phải dạng YYYY-MM-DD");
+            }
+        }
+        if (!class_exists('TGS_Acc_Kho_Phieu_Local')) {
+            WP_CLI::error('Thiếu lớp chép chứng từ kho (TGS_Acc_Kho_Phieu_Local)');
+        }
+        $o = ['from' => (string) ($assoc['from'] ?? ''), 'to' => (string) ($assoc['to'] ?? ''), 'dry' => empty($assoc['apply'])];
+        $s = TGS_Acc_Site::in_blog($blog, static function () use ($blog, $o) {
+            return TGS_Acc_Kho_Phieu_Local::pull($blog, $o);
+        });
+        if (($assoc['format'] ?? 'table') === 'json') {
+            WP_CLI::line((string) wp_json_encode($s, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
+        } else {
+            $keys = ['branch', 'from', 'to', 'fetched', 'foreign', 'applied', 'unchanged', 'removed', 'failed'];
+            WP_CLI\Utils\format_items('table', [array_intersect_key($s + array_fill_keys($keys, ''), array_flip($keys))], $keys);
+            foreach ((array) ($s['errors'] ?? []) as $e) WP_CLI::warning((string) $e);
+        }
+        if (isset($s['skipped_reason'])) {
+            WP_CLI::warning('Bỏ qua: ' . $s['skipped_reason']);
+            WP_CLI::halt(1);
+        }
+        if (!$s['ok']) WP_CLI::halt(1);
+        WP_CLI::success($s['dry'] ? 'Chạy thử xong — chưa ghi gì (thêm --apply để ghi).' : 'Đã chép.');
+    }
+
     private static function blog_arg($assoc)
     {
         // [2026-11-22 04:00 PM Johnny Chu - Chu Hoàng Anh] WP-CLI giữ --blog làm tham số chung (tên cũ của --url) nên --blog=N không tới lệnh: dùng --shop=N.
