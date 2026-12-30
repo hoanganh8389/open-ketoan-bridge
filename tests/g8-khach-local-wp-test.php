@@ -132,11 +132,17 @@ try {
     $due();
     $O::run();
     $b = $box($PH[1]);
-    check('khoá thiếu quyền ghi (403) → vẫn chờ (không dead), không mở rộng khoá', $b[0]['status'] === 'pending' && (int) $b[0]['attempts'] === 0, $b);
+    // [2026-12-31 Võ Hoàng] chốt anh Hoàng 31/12: kế toán trả 403 → Hỏng "thiếu quyền" ngay, không thử lại mãi; cấp quyền rồi bấm Gửi lại (đóng góp)
+    check('khoá thiếu quyền ghi (403) → Hỏng (dead) lý do thiếu quyền, không mở rộng khoá', $b[0]['status'] === 'dead'
+        && strpos((string) $b[0]['last_error'], 'FORBIDDEN: ') === 0 && strpos((string) $b[0]['last_error'], 'thiếu quyền') !== false, $b);
     $ctl['upsert'] = 'ok'; $put();
     $due();
     $O::run();
-    check('kế toán lên lại → gửi bù (sent), đối tượng có ở kế toán', $box($PH[1])[0]['status'] === 'sent' && isset($parts()[$PH[1]]));
+    check('chưa bấm Gửi lại → dòng Hỏng giữ nguyên (không tự thử lại)', $box($PH[1])[0]['status'] === 'dead' && !isset($parts()[$PH[1]]));
+    $O::replay((int) $b[0]['outbox_id']);
+    $due();
+    $O::run();
+    check('cấp lại quyền + Gửi lại → gửi bù (sent), đối tượng có ở kế toán', $box($PH[1])[0]['status'] === 'sent' && isset($parts()[$PH[1]]));
 
     /* ---------------- gộp theo SĐT + xung đột ---------------- */
     $all = $parts();
