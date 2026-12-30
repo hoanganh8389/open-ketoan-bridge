@@ -45,7 +45,8 @@ if (!defined('ABSPATH')) {
 
 class TGS_Acc_Master_Gate
 {
-    const DB_VERSION = '1';
+    // [2026-12-30] v2: cột close_reason — lý do một dòng chờ tự đóng (giá trị kế toán đã qua luật / kế toán trả về đúng giá trị đang dùng).
+    const DB_VERSION = '2';
     const DB_OPTION = 'tgs_acc_master_hold_db';
     const TABLE = 'tgs_acc_master_hold';
 
@@ -115,6 +116,14 @@ class TGS_Acc_Master_Gate
     const ST_IGNORED = 'ignored';
     const ST_SUPERSEDED = 'superseded';
     const ST_LOGGED = 'logged';
+
+    // [2026-12-30] Lý do tự đóng dòng chờ (cột close_reason; status = superseded, decided_by = 0).
+    /** Kế toán gửi giá trị mới qua được luật → ghi giá trị mới, dòng chờ cũ hết cần duyệt. */
+    const CLOSE_PASSED = 'passed-rule';
+    /** Kế toán trả về ĐÚNG giá trị bên này đang dùng (vd giá về 0 rồi sửa lại giá cũ) → không có gì để duyệt nữa. */
+    const CLOSE_SAME = 'same-as-current';
+    /** Kế toán gửi giá trị khác cũng không qua luật → dòng mới thay dòng cũ. */
+    const CLOSE_REPLACED = 'replaced';
 
     /** @var bool */
     private $dry;
@@ -325,6 +334,7 @@ class TGS_Acc_Master_Gate
             last_seen_at DATETIME NULL,
             decided_at DATETIME NULL,
             decided_by BIGINT UNSIGNED NOT NULL DEFAULT 0,
+            close_reason VARCHAR(32) NULL,
             PRIMARY KEY  (id),
             UNIQUE KEY hash (hash),
             KEY status_ref (status, kind, ref_key)
@@ -450,16 +460,19 @@ class TGS_Acc_Master_Gate
         if ($strict) {
             // Dòng pending khác của cùng mã + trường: giá trị mới thay giá trị cũ.
             $wpdb->query($wpdb->prepare(
-                "UPDATE {$T} SET status = %s, last_seen_at = %s WHERE status = %s AND kind = %s AND ref_key = %s AND field = %s AND hash <> %s",
-                self::ST_SUPERSEDED, $now, self::ST_PENDING, $kind, $ref, $field, $hash
+                "UPDATE {$T} SET status = %s, last_seen_at = %s, close_reason = %s WHERE status = %s AND kind = %s AND ref_key = %s AND field = %s AND hash <> %s",
+                self::ST_SUPERSEDED, $now, self::CLOSE_REPLACED, self::ST_PENDING, $kind, $ref, $field, $hash
             ));
+            // [2026-12-30] nạp danh sách pending từ CSDL TRƯỚC khi đánh dấu — trước đây hold() chạy trước clear() trong một lượt làm
+            // $this->pending chỉ còn khoá vừa giữ, clear() các mã khác không thấy dòng pending cũ → dòng chờ không bao giờ tự đóng.
+            $this->load_pending();
             $this->pending[$kind . '|' . $ref . '|' . $field] = true;
         }
         if ($row) {
             $wpdb->query($wpdb->prepare("UPDATE {$T} SET seen_count = seen_count + 1, last_seen_at = %s WHERE id = %d", $now, (int) $row['id']));
             if ($strict && !in_array((string) $row['status'], [self::ST_PENDING, self::ST_IGNORED], true)) {
                 // Đã duyệt / bị thay rồi mà kế toán lại gửi đúng giá trị đó (bản đang có đã khác) → mở lại chờ duyệt.
-                $wpdb->update($T, ['status' => self::ST_PENDING, 'decided_at' => null, 'decided_by' => 0], ['id' => (int) $row['id']]);
+                $wpdb->update($T, ['status' => self::ST_PENDING, 'decided_at' => null, 'decided_by' => 0, 'close_reason' => null], ['id' => (int) $row['id']]);
             }
             return $strict;
         }
@@ -482,33 +495,66 @@ class TGS_Acc_Master_Gate
         return $strict;
     }
 
-    /** Giá trị mới đã qua luật: dòng pending cùng mã + trường (nếu có) không còn cần duyệt → superseded. */
-    public function clear($kind, $ref, $field)
+    /** Nạp một lần mỗi lượt: khoá kind|ref|field đang pending. */
+    private function load_pending()
     {
-        if ($this->dry) {
+        if ($this->pending !== null) {
             return;
         }
-        if ($this->pending === null) {
-            $this->pending = [];
-            global $wpdb;
-            $T = self::table();
-            if (get_site_option(self::DB_OPTION) === self::DB_VERSION) {
-                foreach ((array) $wpdb->get_results($wpdb->prepare("SELECT kind, ref_key, field FROM {$T} WHERE status = %s", self::ST_PENDING), ARRAY_A) as $r) {
-                    $this->pending[$r['kind'] . '|' . $r['ref_key'] . '|' . $r['field']] = true;
-                }
+        $this->pending = [];
+        global $wpdb;
+        $T = self::table();
+        if (get_site_option(self::DB_OPTION)) {
+            self::maybe_install(); // bảng bản cũ (chưa có close_reason): nâng ngay, không chờ admin_init
+        }
+        if (get_site_option(self::DB_OPTION) === self::DB_VERSION) {
+            foreach ((array) $wpdb->get_results($wpdb->prepare("SELECT kind, ref_key, field FROM {$T} WHERE status = %s", self::ST_PENDING), ARRAY_A) as $r) {
+                $this->pending[$r['kind'] . '|' . $r['ref_key'] . '|' . $r['field']] = true;
             }
         }
+    }
+
+    /**
+     * Dòng pending cùng mã + trường (nếu có) không còn cần duyệt → superseded, ghi lý do đóng (close_reason) + một dòng ghi chú lượt kéo
+     * (không ghi giá trị). $reason: CLOSE_PASSED (giá trị mới qua luật, đã ghi) | CLOSE_SAME (kế toán trả về đúng giá trị đang dùng).
+     * @return int số dòng đã đóng
+     */
+    public function clear($kind, $ref, $field, $reason = self::CLOSE_PASSED)
+    {
+        if ($this->dry) {
+            return 0;
+        }
+        $this->load_pending();
         $k = $kind . '|' . $ref . '|' . $field;
         if (empty($this->pending[$k])) {
-            return;
+            return 0;
         }
         global $wpdb;
         $T = self::table();
-        $wpdb->query($wpdb->prepare(
-            "UPDATE {$T} SET status = %s, last_seen_at = %s WHERE status = %s AND kind = %s AND ref_key = %s AND field = %s",
-            self::ST_SUPERSEDED, current_time('mysql'), self::ST_PENDING, $kind, $ref, $field
+        $now = current_time('mysql');
+        $n = (int) $wpdb->query($wpdb->prepare(
+            "UPDATE {$T} SET status = %s, last_seen_at = %s, decided_at = %s, decided_by = 0, close_reason = %s WHERE status = %s AND kind = %s AND ref_key = %s AND field = %s",
+            self::ST_SUPERSEDED, $now, $now, (string) $reason, self::ST_PENDING, $kind, $ref, $field
         ));
         unset($this->pending[$k]);
+        if ($n > 0) {
+            $this->notes[] = sprintf('G4a %s %s: tự đóng %d dòng chờ duyệt — %s', $ref, $field, $n, self::close_reason_text($reason));
+        }
+        return $n;
+    }
+
+    /** Câu cho người đọc của lý do đóng. */
+    public static function close_reason_text($reason)
+    {
+        switch ((string) $reason) {
+            case self::CLOSE_SAME:
+                return 'kế toán trả về đúng giá trị đang dùng';
+            case self::CLOSE_PASSED:
+                return 'giá trị mới của kế toán qua luật, đã ghi';
+            case self::CLOSE_REPLACED:
+                return 'kế toán gửi giá trị khác, dòng mới thay';
+        }
+        return (string) $reason;
     }
 
     public function stat()

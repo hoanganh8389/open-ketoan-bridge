@@ -816,7 +816,9 @@ class TGS_Acc_Catalog_Sync
     {
         $old = $cur['global_product_tax'] ?? null;
         if ($cur && $old !== null && abs((float) $old - (float) $rate) < 0.0005) {
-            return; // không đổi
+            // [2026-12-30] không đổi — kế toán trả về đúng thuế đang dùng: dòng chờ tax-change cũ (nếu có) tự đóng, ghi lý do.
+            $this->gate()->clear('product', $sku, 'global_product_tax', TGS_Acc_Master_Gate::CLOSE_SAME);
+            return;
         }
         $rule = TGS_Acc_Master_Gate::tax_issue($rate, $cur ? $old : null);
         if ($rule) {
@@ -921,8 +923,12 @@ class TGS_Acc_Catalog_Sync
             $old = $cur_row && !(int) $cur_row['is_deleted'] ? $cur_row['unit_price'] : null;
             $new = isset($pr['price']) && $pr['price'] !== null ? $pr['price'] : null;
             $same = $cur_row && ($old === null) === ($new === null) && ($new === null || (is_numeric($new) && abs((float) $old - (float) $new) < 0.0005));
-            if (!$same) {
-                $ref = "{$pr['priceListCode']}|{$sku}|{$unit}";
+            $ref = "{$pr['priceListCode']}|{$sku}|{$unit}";
+            if ($same) {
+                // [2026-12-30] Kế toán trả về đúng giá đang dùng (vd giá về 0 / ×100 rồi sửa lại): dòng chờ price-to-zero / price-jump
+                // của mã này không còn gì để duyệt → tự đóng, ghi lý do (close_reason = same-as-current + ghi chú lượt kéo).
+                $this->gate()->clear('price', $ref, 'unit_price', TGS_Acc_Master_Gate::CLOSE_SAME);
+            } else {
                 $rule = TGS_Acc_Master_Gate::price_issue($new, $old);
                 if ($rule) {
                     $target = [
