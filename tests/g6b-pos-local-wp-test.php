@@ -189,10 +189,11 @@ try {
     $n0 = count($ssos());
     $due();
     $r = $O::run();
-    // [2026-12-30] tgs_pos (chốt 24/12): chưa tới được kế toán (5xx / 401 / 403 / quá giờ / trả HTML) và kỳ khoá → CHỜ (waiting), không tính lần thử;
+    // [2026-12-30] tgs_pos (chốt 24/12): chưa tới được kế toán (5xx / 401 / quá giờ / trả HTML) và kỳ khoá → CHỜ (waiting), không tính lần thử;
     // chỉ lỗi nghiệp vụ tạm (POS_CODE_TAKEN, POSTING_FAILED) mới tính lần thử (retry).
-    check('một lượt: 3 gửi được (mới / trùng / chờ duyệt), 4 lỗi hẳn, 2 lỗi tạm tính lần thử, 5 chờ kế toán (không tính lần thử)',
-        $r['sent'] === 3 && $r['dead'] === 4 && $r['retry'] === 2 && $r['waiting'] === 5, wp_json_encode($r));
+    // [2026-12-31 Võ Hoàng] tgs_pos (chốt Hoàng 31/12): kế toán trả 403 (thiếu quyền) → hỏng NGAY, lý do đầu "FORBIDDEN: … thiếu quyền" (đóng góp)
+    check('một lượt: 3 gửi được (mới / trùng / chờ duyệt), 4 lỗi hẳn + 1 thiếu quyền (403) hỏng ngay, 2 lỗi tạm tính lần thử, 4 chờ kế toán (không tính lần thử)',
+        $r['sent'] === 3 && $r['dead'] === 5 && $r['retry'] === 2 && $r['waiting'] === 4, wp_json_encode($r));
     // [2026-12-30] phiên thu ngân gửi đơn mang thêm catalog:read (kế toán đọc core.policy.list khi nhận đơn) — vé thu ngân vốn có
     check('cả lượt dùng MỘT phiên pos:sell + catalog:read của thu ngân ghi đơn (đệm), không khoá API', count($ssos()) === $n0 + 1 && $ssos()[$n0]['sso']['perms'] === ['catalog:read', 'pos:sell']
         && $ssos()[$n0]['sso']['wp_user_id'] === $staff);
@@ -211,7 +212,11 @@ try {
         $x = $row($m);
         check("$m → lỗi tạm (pending, lần thử 1, ghi $needle)", $x['status'] === 'pending' && (int) $x['attempts'] === 1 && strpos((string) $x['last_error'], $needle) !== false, (string) $x['last_error']);
     }
-    foreach (['period' => 'PERIOD_LOCKED', 'e503' => 'HTTP 503', 'html' => 'ketoan_bad_response', 'auth' => 'HTTP 403', 'slow' => 'không tới được'] as $m => $needle) {
+    $x = $row('auth');
+    check('auth (kế toán 403) → dead ngay, 1 lần thử, không chờ, lỗi đầu FORBIDDEN: … thiếu quyền, giữ mã gốc HTTP 403', $x['status'] === 'dead' && (int) $x['attempts'] === 1
+        && (int) $x['waits'] === 0 && strpos((string) $x['last_error'], 'FORBIDDEN: ') === 0 && strpos((string) $x['last_error'], 'thiếu quyền') !== false
+        && strpos((string) $x['last_error'], 'HTTP 403') !== false, (string) $x['last_error']);
+    foreach (['period' => 'PERIOD_LOCKED', 'e503' => 'HTTP 503', 'html' => 'ketoan_bad_response', 'slow' => 'không tới được'] as $m => $needle) {
         $x = $row($m);
         check("$m → chờ kế toán (pending, lần thử 0, lần chờ 1, ghi $needle)", $x['status'] === 'pending' && (int) $x['attempts'] === 0 && (int) $x['waits'] === 1
             && strpos((string) $x['last_error'], $needle) !== false, (string) $x['last_error'] . ' attempts=' . $x['attempts'] . ' waits=' . $x['waits']);
@@ -234,10 +239,11 @@ try {
     $n1 = count($ssos());
     $due();
     $r = $O::run();
-    check('phiên cũ bị thu (401) → đổi phiên mới một lần, 7 dòng lỗi tạm gửi được', $r['sent'] === 7 && count($ssos()) === $n1 + 1 && $row('slow')['status'] === 'sent', wp_json_encode($r) . ' sso+' . (count($ssos()) - $n1));
+    check('phiên cũ bị thu (401) → đổi phiên mới một lần, 6 dòng lỗi tạm gửi được (dòng 403 đã hỏng, không tự gửi)', $r['sent'] === 6 && $row('auth')['status'] === 'dead' && count($ssos()) === $n1 + 1 && $row('slow')['status'] === 'sent', wp_json_encode($r) . ' sso+' . (count($ssos()) - $n1));
     $rc = json_decode((string) $row('e503')['receipt'], true);
     check('kế toán ghi số khác số WP → codeMatch = false, giữ cả hai số', $rc['codeMatch'] === false && $rc['orderCode'] === 'BH2612000099' && $rc['reservedCode'] === $orders['e503']['code'], wp_json_encode($rc));
     check('gửi lại tay dòng dead sau khi kế toán sửa → sent', $O::replay((int) $row('conflict')['outbox_id']) && ($ctl['orders'][$orders['conflict']['id']] = 'dup') && $put() && $O::run()['sent'] === 1);
+    check('dòng 403: cấp lại quyền rồi bấm Gửi lại → sent', $O::replay((int) $row('auth')['outbox_id']) && $O::run()['sent'] === 1 && $row('auth')['status'] === 'sent');
     remove_filter('tgs_acc_pos_local_send_timeout', $tmo);
     $x = $L::send('pos.return', [], ['outbox_id' => 1]);
     check('loại dòng cầu nối chưa gửi → lỗi hẳn', $x['ok'] === false && !empty($x['permanent']));
