@@ -31,6 +31,8 @@
         'def-invalid': 'Định nghĩa hỏng', 'version-back': 'Phiên bản lùi', 'version-reuse': 'Cùng bản khác nội dung', 'mass-delete': 'Xoá hàng loạt'
     };
     var ST = { pending: 'Đang chờ', approved: 'Đã duyệt', ignored: 'Đã bỏ qua', superseded: 'Bị thay', logged: 'Chỉ ghi nhật ký' };
+    // [2026-12-30] lý do tự đóng (cột close_reason) — trùng TGS_Acc_Master_Gate::close_reason_text
+    var WHY = { 'same-as-current': 'Tự đóng: kế toán trả về đúng giá trị đang dùng', 'passed-rule': 'Tự đóng: giá trị mới qua luật, đã ghi', replaced: 'Bị thay: kế toán gửi giá trị khác' };
     var state = null;
     var note = function (id, msg, bad) { var el = $(id); el.textContent = msg || ''; el.style.color = bad ? '#b91c1c' : ''; };
     var show = function (v) { return v === null || v === undefined ? '—' : esc(typeof v === 'object' ? JSON.stringify(v) : String(v)); };
@@ -87,7 +89,7 @@
                       + '<button type="button" class="tacc-btn ghost" data-act="ignore">Bỏ qua</button>'
                     : '';
                 return '<tr data-id="' + r.id + '"><td>' + r.id + '</td><td><b>' + esc(r.sku) + '</b><br><small class="tacc-muted">' + esc(r.ref_key) + '</small></td><td>' + esc(r.field) + '</td><td>' + esc(RULE[r.rule] || r.rule)
-                    + '</td><td>' + show(r.old_value) + '</td><td>' + show(r.new_value) + '</td><td class="r">' + r.seen_count + '</td><td>' + esc(r.last_seen_at || '') + '</td><td>' + esc(ST[r.status] || r.status) + '</td><td>' + act + '</td></tr>';
+                    + '</td><td>' + show(r.old_value) + '</td><td>' + show(r.new_value) + '</td><td class="r">' + r.seen_count + '</td><td>' + esc(r.last_seen_at || '') + '</td><td>' + esc(r.close_reason && WHY[r.close_reason] ? WHY[r.close_reason] : (ST[r.status] || r.status)) + '</td><td>' + act + '</td></tr>';
             }).join('') + '</tbody>' : '<tr><td class="tacc-muted">Không có dòng nào.</td></tr>';
         }).catch(function (e) { note('#taccHoldNote', e.message, true); });
     }
