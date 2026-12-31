@@ -130,6 +130,8 @@ class TGS_Acc_Catalog_Sync
         add_filter('tgs_okt_connected', [__CLASS__, 'connected'], 10, 2);
         // [2026-12-30] G9b — tgs_pos hỏi trước khi ghi dấu "đã từng nối kế toán": bắt tay kế toán được VÀ đã kéo xong danh mục cho site này.
         add_filter('tgs_pos_ketoan_site_linked', [__CLASS__, 'site_linked'], 10, 2);
+        // [2027-01-01] Màn mạng "POS React" của tgs_pos hỏi lý do site chưa nối thật (chỉ hiển thị, không chặn bán).
+        add_filter('tgs_pos_ketoan_site_link_reason', [__CLASS__, 'site_link_reason'], 10, 2);
         if (!self::enabled()) {
             add_action('init', static function () {
                 wp_clear_scheduled_hook(self::CRON);
@@ -181,6 +183,34 @@ class TGS_Acc_Catalog_Sync
             return false;
         }
         return class_exists('TGS_Acc_Connection') && TGS_Acc_Connection::connected($blog_id);
+    }
+
+    /**
+     * [2027-01-01] Filter `tgs_pos_ketoan_site_link_reason` — lý do site CHƯA nối thật, cùng ba bước và cùng thứ tự với site_linked():
+     *   'no_branch'        site chưa có mã chi nhánh;
+     *   'not_pulled'       chưa có lượt kéo danh mục thành công thấy chi nhánh của site;
+     *   'handshake_failed' bắt tay kế toán bằng khoá của site không được (TGS_Acc_Connection::connected, đệm 60 giây);
+     *   ''                 cả ba đạt (đã nối).
+     * Chỉ để màn mạng "POS React" của tgs_pos hiển thị khi quản trị bấm "Kiểm lại" — không dùng để chặn bán. Giá trị khác '' từ nơi khác giữ nguyên.
+     *
+     * @param string $reason  Lý do do filter trước trả (mặc định '').
+     * @param int    $blog_id Site cần hỏi.
+     * @return string Mã lý do như trên.
+     */
+    public static function site_link_reason($reason, $blog_id = 0)
+    {
+        if ((string) $reason !== '') {
+            return (string) $reason;
+        }
+        $blog_id = (int) $blog_id;
+        $code = ($blog_id > 0 && class_exists('TGS_Acc_Source')) ? (string) TGS_Acc_Source::branch_of_blog($blog_id) : '';
+        if ($code === '') {
+            return 'no_branch';
+        }
+        if (!self::pulled_for($blog_id)) {
+            return 'not_pulled';
+        }
+        return (class_exists('TGS_Acc_Connection') && TGS_Acc_Connection::connected($blog_id)) ? '' : 'handshake_failed';
     }
 
     /** Đã có lượt kéo danh mục thành công thấy chi nhánh của site này ở kế toán? Không gọi mạng. */

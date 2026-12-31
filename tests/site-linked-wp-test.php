@@ -68,10 +68,12 @@ $hand(true);
 $http = [];
 $check('shop mới (chưa mã chi nhánh, chưa kéo danh mục) → chưa nối', apply_filters('tgs_pos_ketoan_site_linked', false, $B) === false);
 $check('  → không gọi kế toán', $http === [], wp_json_encode($http));
+$check('  lý do (màn mạng POS React): no_branch', apply_filters('tgs_pos_ketoan_site_link_reason', '', $B) === 'no_branch');
 
 // 2. Có mã chi nhánh, chưa kéo
 update_blog_option($B, 'tgs_acc_branch_code', $CODE);
 $check('có mã chi nhánh, chưa lượt kéo nào thấy chi nhánh → chưa nối', $S::pulled_for($B) === false && apply_filters('tgs_pos_ketoan_site_linked', false, $B) === false);
+$check('  lý do: not_pulled', apply_filters('tgs_pos_ketoan_site_link_reason', '', $B) === 'not_pulled');
 
 // 3. Lượt kéo: chạy thử / lỗi giữa chừng / kế toán không biết chi nhánh → không ghi
 (new $S())->sync(['api' => $api(false, [$CODE]), 'full' => true, 'dry' => true]);
@@ -92,8 +94,12 @@ $check('kéo lại không ghi đè thời điểm thấy lần đầu', ((array)
 // 5. Bắt tay
 $hand(false);
 $check('đã kéo danh mục, bắt tay hỏng → chưa nối', apply_filters('tgs_pos_ketoan_site_linked', false, $B) === false);
+$check('  lý do: handshake_failed', apply_filters('tgs_pos_ketoan_site_link_reason', '', $B) === 'handshake_failed');
 $hand(true);
 $check('đã kéo danh mục + bắt tay được → đã nối', apply_filters('tgs_pos_ketoan_site_linked', false, $B) === true);
+$check('  lý do: rỗng (đã nối)', apply_filters('tgs_pos_ketoan_site_link_reason', '', $B) === '');
+$check('filter lý do có đăng ký; lý do từ nơi khác giữ nguyên; blog 0 → no_branch', has_filter('tgs_pos_ketoan_site_link_reason', [$S, 'site_link_reason']) !== false
+    && apply_filters('tgs_pos_ketoan_site_link_reason', 'x', $B) === 'x' && $S::site_link_reason('', 0) === 'no_branch');
 $check('giá trị true từ nơi khác (đường lùi) giữ nguyên', apply_filters('tgs_pos_ketoan_site_linked', true, 0) === true);
 $check('blog 0 / âm → chưa nối', $S::site_linked(false, 0) === false && $S::site_linked(false, -1) === false);
 
