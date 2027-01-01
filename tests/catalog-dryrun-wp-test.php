@@ -3,6 +3,11 @@
  * SW4b-2 — TGS_Acc_Catalog_Dryrun (kiểm thử danh mục bằng dryRun của kế toán) với client giả: dựng dòng, chia lô, gộp lỗi theo dòng,
  * lưu kết quả, ô ở màn tsm "Chuẩn hàng hoá", nút admin-post. Chạy TRONG WordPress thử; thêm mã / nhóm tạm rồi xoá.
  *   wp eval-file wp-content/plugins/open-ketoan-bridge/tests/catalog-dryrun-wp-test.php --url=shop-b.okt.local
+ *
+ * [2027-01-01 Võ Hoàng] Môi trường: blog chạy bài phải đã nối kế toán (TGS_Acc_Config::ready_for — có địa chỉ + khoá), vì run() dừng
+ * trước khi gửi nếu blog chưa nối. Client kế toán là bản giả nên địa chỉ / khoá giả cũng được, không gọi mạng, ví dụ trên WP tạm:
+ *   wp --url=shop-b.okt.local option update tgs_acc_bridge_config '{"url":"http://accounting.invalid","key":"khoa-gia"}' --format=json
+ * Chạy bằng `php` trơn (không qua wp eval-file) thì thoát 1 không in gì.
  */
 // [2026-11-24 09:40 PM Johnny Chu - Chu Hoàng Anh] SW4b-2 — test.
 
@@ -13,6 +18,7 @@ $ok = 0; $fail = 0;
 $check = function ($name, $cond, $extra = '') use (&$ok, &$fail) { if ($cond) { $ok++; echo "  ok  {$name}\n"; } else { $fail++; echo "SAI: {$name}" . ($extra !== '' ? " — {$extra}" : '') . "\n"; } };
 wp_set_current_user(1);
 $B = (int) get_current_blog_id();
+$check('điều kiện chạy: blog đã nối kế toán (địa chỉ + khoá; client giả, không gọi mạng)', TGS_Acc_Config::ready_for($B), "blog {$B}");
 $P = tgs_catalog_table('product', $B); $C = tgs_catalog_table('cat', $B); $U = tgs_catalog_table('unit', $B);
 $before = TGS_Acc_Site::opt($B, TGS_Acc_Catalog_Dryrun::OPTION, null);
 $tag = 'DR' . mt_rand(1000, 9999);
