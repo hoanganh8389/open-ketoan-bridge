@@ -60,6 +60,15 @@
  *    nhận bool → "chưa biết" = true (CHẶN đổi, chốt 24/12) — bộ lọc `tgs_acc_shift_open_unknown` hoặc hằng TGS_ACC_SHIFT_UNKNOWN_ALLOW=true
  *    cho đổi khi chưa biết (quản trị mạng tự chịu).
  *
+ * 4. [2027-01-02 Võ Hoàng] G10 — bộ lọc `tgs_pos_local_ketoan_order` (null, thân đơn, thu ngân) → ketoan_order(): đơn có voucher / đổi điểm
+ *    của shop local gửi NGAY lúc bán (không qua hộp thư) POST /api/v1/m/pos/orders, thân + Idempotency-Key `pos-order:<id>` + X-Branch y như
+ *    send() (dòng hộp thư ghi `sent` nên không gửi lại). Phiên thu ngân thu hẹp về PERMS_VOUCHER (pos:sell, catalog:read, loyalty:read,
+ *    voucher:use — vé thu ngân vốn có; không mở rộng khoá website). Chờ tối đa VOUCHER_TIMEOUT giây (bộ lọc tgs_acc_pos_local_voucher_timeout).
+ *    Bộ lọc `tgs_pos_local_ketoan_ready` → ketoan_ready(): đã nối + không tạm dừng (không → tgs_pos chặn trước khi giữ số phiếu).
+ *    Kế toán kiểm + trừ voucher / điểm trong lệnh ghi đơn như hôm nay. Trả {ok, order, receipt} hoặc {ok:false, unreachable, status, code, reason,
+ *    message, details}: không tới được / quá giờ / 5xx / 408 / 425 / 429 / chưa nối / tạm dừng = unreachable (tgs_pos chặn voucher / điểm);
+ *    4xx khác = kế toán từ chối (giữ lý do + câu kế toán để thu ngân biết voucher nào, vì sao).
+ *
  * @package tgs_accounting_bridge
  */
 // [2026-12-24 Nguyễn Văn Thủy] G6b — cầu nối gắn ba móc của shop nguồn local: đường gửi hộp thư, quét BH10 hằng đêm, ca kế toán khi đổi nguồn (đóng góp)
@@ -86,6 +95,12 @@ final class TGS_Acc_Pos_Local
      *  core.policy.list (kiểm lại KM đơn mất mạng, mã bỏ tích Xuất VAT, TK hạch toán của chương trình); thiếu quyền thì kế toán nuốt lỗi,
      *  đơn WP vào sổ mà không được kiểm như đơn máy bán gửi thẳng (diễn tập UAT với kế toán thật 30/12). */
     const PERMS_SELL = ['pos:sell', 'catalog:read'];
+    /** [2027-01-02 Võ Hoàng] G10 — quyền phiên cho đơn voucher / đổi điểm gửi ngay lúc bán: PERMS_SELL + loyalty:read + voucher:use — cả hai
+     *  VÉ THU NGÂN CỦA MÁY BÁN VỐN CÓ (TGS_POS_React_Shell::default_perms), kế toán cần để kiểm voucher (voucher.order.quote) / điểm
+     *  (loyalty.redeem.quote) trong giao dịch ghi đơn. Không mở rộng khoá website (đóng góp) */
+    const PERMS_VOUCHER = ['pos:sell', 'catalog:read', 'loyalty:read', 'voucher:use'];
+    /** G10: chờ kế toán tối đa (giây) — thu ngân đang đứng chờ ở quầy; bộ lọc tgs_acc_pos_local_voucher_timeout. */
+    const VOUCHER_TIMEOUT = 10;
     /** Loại phiếu quét: bán (BH10) + trả (BH11). */
     const SWEEP_KINDS = ['sale', 'sale_return'];
 
@@ -98,6 +113,8 @@ final class TGS_Acc_Pos_Local
         add_filter('tgs_pos_local_outbox_transport', [__CLASS__, 'transport_filter'], 10, 1);
         add_action('tgs_pos_local_reconcile_bh10_sweep', [__CLASS__, 'bh10_sweep'], 10, 2);
         add_filter('tgs_pos_source_mode_shift_open', [__CLASS__, 'shift_open'], 10, 4);
+        add_filter('tgs_pos_local_ketoan_order', [__CLASS__, 'ketoan_order'], 10, 3); // [2027-01-02 Võ Hoàng] G10 (đóng góp)
+        add_filter('tgs_pos_local_ketoan_ready', [__CLASS__, 'ketoan_ready'], 10, 2);
     }
 
     /** Blog đã nối kế toán (URL + khoá) VÀ ký được vé thu ngân để đổi phiên (khoá chung SSO + hàm vé của tgs_pos). */
@@ -185,6 +202,68 @@ final class TGS_Acc_Pos_Local
             return self::fail($oid, $id, self::classify($res));
         }
         return ['ok' => true, 'receipt' => self::receipt($res, $draft)];
+    }
+
+    /**
+     * [2027-01-02 Võ Hoàng] G10 — bộ lọc `tgs_pos_local_ketoan_order` (tgs_pos TGS_POS_Local_Voucher::send): đơn có voucher / đổi điểm của shop
+     * nguồn `local` gửi NGAY POST /api/v1/m/pos/orders bằng phiên thu ngân của người đang bán (PERMS_VOUCHER), cùng thân + Idempotency-Key
+     * `pos-order:<id>` như dòng hộp thư đi (send) — kế toán kiểm + trừ voucher / điểm trong giao dịch ghi đơn (khoá theo mã), gửi lại cùng id
+     * trả đơn cũ (không trừ hai lần). Chờ tối đa VOUCHER_TIMEOUT giây.
+     * @param mixed $current kết quả lớp khác đã gắn (mảng thì giữ)
+     * @param array $body thân đơn (tgs_pos dựng như dòng hộp thư: số WP, chi nhánh, ca, offlineCreatedAt, codeSource wp)
+     * @return array ['ok' => true, 'order', 'receipt'] | ['ok' => false, 'unreachable' => bool, 'status' => HTTP (0 = không tới được), 'code', 'reason', 'message', 'details'] (đóng góp)
+     */
+    /** [2027-01-02 Võ Hoàng] G10 — bộ lọc tgs_pos_local_ketoan_ready: blog đã nối (URL + khoá + khoá ký vé) và không tạm dừng gửi (đóng góp) */
+    public static function ketoan_ready($current, $blog = 0)
+    {
+        $blog = (int) ($blog ?: get_current_blog_id());
+        return (bool) $current || (self::connected($blog) && !self::paused($blog));
+    }
+
+    public static function ketoan_order($current, $body, $user = 0)
+    {
+        if (is_array($current)) return $current;
+        $body = is_array($body) ? $body : [];
+        $id = (string) ($body['id'] ?? '');
+        $no = static function ($code, $msg, $unreachable = true, $status = 0) {
+            return ['ok' => false, 'unreachable' => $unreachable, 'status' => $status, 'code' => $code, 'reason' => '', 'message' => $msg, 'details' => null];
+        };
+        if ($id === '' || !preg_match('/^[A-Za-z0-9._:-]{8,64}$/', $id)) return $no('VALIDATION_ERROR', 'Thiếu id đơn', false, 400);
+        $blog = (int) get_current_blog_id();
+        if (!self::connected($blog)) return $no('KETOAN_NOT_CONFIGURED', 'Blog chưa có URL / khoá kế toán / khoá đăng nhập WordPress');
+        if (self::paused($blog)) return $no('KETOAN_PAUSED', 'Shop đang tạm dừng gửi kế toán (wp tgs-acc pause)');
+        $user = (int) $user ?: (int) get_current_user_id();
+        $body['codeSource'] = 'wp';
+        $keep = TGS_Acc_Api_Client::$request_timeout;
+        TGS_Acc_Api_Client::$request_timeout = max(1, (int) apply_filters('tgs_acc_pos_local_voucher_timeout', self::VOUCHER_TIMEOUT));
+        try {
+            $res = TGS_Acc_Ketoan_Session::call($blog, $user, self::PERMS_VOUCHER, static function (TGS_Acc_Api_Client $c, $branch) use ($id, $body) {
+                return $c->with_headers(['Idempotency-Key' => 'pos-order:' . $id, 'X-Branch' => $branch])->post_json(self::ORDERS_PATH, $body);
+            });
+        } finally {
+            TGS_Acc_Api_Client::$request_timeout = $keep;
+        }
+        if (!is_wp_error($res)) {
+            $res = (array) $res;
+            return ['ok' => true, 'order' => is_array($res['order'] ?? null) ? $res['order'] : [], 'receipt' => self::receipt($res, $body)];
+        }
+        $d = $res->get_error_data();
+        $http = is_array($d) ? (int) ($d['status'] ?? 0) : 0;
+        $reason = is_array($d) ? (string) ($d['reason'] ?? '') : '';
+        $msg = (string) $res->get_error_message();
+        // Chi tiết lỗi kế toán (TGS_Acc_Api_Client nối JSON details sau " — ") → trả lại để máy bán báo đúng (voucher nào, đã dùng ở đơn nào).
+        $details = null;
+        $p = strpos($msg, ' — {');
+        if ($p !== false) {
+            $j = json_decode(substr($msg, $p + strlen(' — ')), true);
+            if (is_array($j)) $details = $j;
+            $msg = substr($msg, 0, $p);
+        }
+        $c = self::classify($res);
+        // Không tới được / quá giờ / 5xx / 408 / 425 / 429 / chưa nối = kế toán không trả lời → tgs_pos chặn voucher / điểm.
+        $unreachable = $http === 0 || $http >= 500 || in_array($http, [408, 425, 429], true) || (empty($c['permanent']) && !in_array($http, [401, 403], true));
+        error_log(sprintf('[tgs_acc_pos_local] G10 đơn %s gửi ngay kế toán: %s', substr($id, 0, 64), (string) ($c['error'] ?? '')));
+        return ['ok' => false, 'unreachable' => $unreachable, 'status' => $http, 'code' => (string) $res->get_error_code(), 'reason' => $reason, 'message' => $msg, 'details' => $details];
     }
 
     /** [2026-12-25 Võ Hoàng] G8 — topic hộp thư → [đường kế toán (sau /orders/<id>), quyền phiên, tiền tố Idempotency-Key, trường thân] (đóng góp) */
