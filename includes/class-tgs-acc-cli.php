@@ -905,6 +905,78 @@ class TGS_Acc_Cli
         if (empty($r['ok'])) WP_CLI::halt(1);
     }
 
+    /**
+     * NT-BH-154 — tài khoản nhận QR máy bán kéo từ kế toán (mỗi shop theo chi nhánh của shop). Số tài khoản che 4 số cuối.
+     *
+     * ## OPTIONS
+     *
+     * [<action>]
+     * : list (mặc định) — xem bảng đã kéo + lượt gần nhất; pull — kéo ngay.
+     *
+     * [--shop=<blog_id>]
+     * : chỉ kéo shop này (với pull).
+     *
+     * [--format=<format>]
+     * : table | json
+     *
+     * @subcommand qr-account
+     */
+    public function qr_account($args, $assoc)
+    {
+        // [2027-01-03 Võ Hoàng] NT-BH-154 — lệnh xem / kéo tài khoản nhận QR theo chi nhánh (đóng góp)
+        if (!class_exists('TGS_Acc_Qr_Account_Sync')) {
+            WP_CLI::error('Thiếu lớp TGS_Acc_Qr_Account_Sync');
+        }
+        $action = (string) ($args[0] ?? 'list');
+        if ($action === 'pull') {
+            if (!TGS_Acc_Qr_Account_Sync::enabled()) {
+                WP_CLI::error('Đang tắt bằng TGS_ACC_PULL_QR_ACCOUNT=false');
+            }
+            $o = ['force' => true];
+            if (isset($assoc['shop']) || isset($assoc['blog'])) {
+                $o['blogs'] = [self::blog_arg($assoc)];
+            }
+            $r = TGS_Acc_Qr_Account_Sync::run($o);
+            $items = [];
+            foreach ($r as $blog => $s) {
+                $items[] = ['blog' => $blog, 'branch' => $s['branch'] ?? '', 'state' => $s['state'] ?? '', 'error' => $s['error'] ?? ''];
+            }
+            if (($assoc['format'] ?? 'table') === 'json') {
+                WP_CLI::line((string) wp_json_encode($items, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
+            } elseif ($items) {
+                WP_CLI\Utils\format_items('table', $items, ['blog', 'branch', 'state', 'error']);
+            } else {
+                WP_CLI::line('Không có shop nào để kéo.');
+            }
+            return;
+        }
+        if ($action !== 'list') {
+            WP_CLI::error('Lệnh: wp tgs-acc qr-account [list|pull] [--shop=N]');
+        }
+        $state = TGS_Acc_Qr_Account_Sync::state();
+        $items = [];
+        $last = static function ($s) { return $s ? $s['state'] . ($s['error'] ? ' ' . $s['error'] : '') : ''; };
+        foreach (TGS_Acc_Qr_Account_Sync::rows() as $row) {
+            $b = (int) $row['source_code'];
+            $no = (string) $row['account_no'];
+            $items[] = ['blog' => $b, 'branch' => $row['branch_code'], 'scope' => $row['scope'], 'bin' => $row['bin'], 'bank' => $row['bank_name'],
+                'account' => strlen($no) > 4 ? str_repeat('*', strlen($no) - 4) . substr($no, -4) : '****',
+                'version' => $row['version'], 'deleted' => (int) $row['is_deleted'], 'pulled_at' => $row['pulled_at'], 'last' => $last($state[$b] ?? null)];
+            unset($state[$b]);
+        }
+        foreach ($state as $b => $s) {
+            $items[] = ['blog' => $b, 'branch' => $s['branch'] ?? '', 'scope' => '', 'bin' => '', 'bank' => '', 'account' => '', 'version' => '', 'deleted' => '',
+                'pulled_at' => '', 'last' => $last($s)];
+        }
+        if (($assoc['format'] ?? 'table') === 'json') {
+            WP_CLI::line((string) wp_json_encode($items, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
+        } elseif ($items) {
+            WP_CLI\Utils\format_items('table', $items, ['blog', 'branch', 'scope', 'bin', 'bank', 'account', 'version', 'deleted', 'pulled_at', 'last']);
+        } else {
+            WP_CLI::line('Chưa kéo lần nào.');
+        }
+    }
+
     private static function blog_arg($assoc)
     {
         // [2026-11-22 04:00 PM Johnny Chu - Chu Hoàng Anh] WP-CLI giữ --blog làm tham số chung (tên cũ của --url) nên --blog=N không tới lệnh: dùng --shop=N.
