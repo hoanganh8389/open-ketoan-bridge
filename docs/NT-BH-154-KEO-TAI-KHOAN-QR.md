@@ -34,6 +34,8 @@ Thu ngân và quản lý shop không cài gì.
 
 Mọi thay đổi ghi `tgs_acc_md_history` (kind = `bank_account`).
 
+**Chữ ký.** Plugin TTCK cố ý khoá tài khoản nhận vào tệp để ai sửa được CSDL cũng không đổi được tiền chảy về đâu. Bảng mới bù lại bằng cột `sig` = HMAC-SHA256(blog | chi nhánh | BIN | số TK | chủ TK), khoá suy từ muối trong wp-config. Sửa thẳng CSDL mà không ký lại ⇒ `for_blog` trả null ⇒ máy bán dùng nguồn cũ; lượt kéo sau ghi lại đúng bản kế toán. Đổi muối wp-config ⇒ chữ ký cũ hỏng đến lượt kéo kế tiếp (tối đa 5 phút, trong lúc đó dùng nguồn cũ).
+
 ## 4. Lệnh
 
 ```sh
@@ -50,4 +52,4 @@ wp tgs-acc qr-account pull --shop=2
 
 ## 6. Kiểm
 
-`tests/qr-account-sync-wp-test.php` (WordPress multisite tạm, kế toán giả): 25 ca.
+`tests/qr-account-sync-wp-test.php` (WordPress multisite tạm, kế toán giả): 28 ca.

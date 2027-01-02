@@ -13,6 +13,10 @@
  * (tgs_pos ký vé → bộ lọc tgs_pos_react_ticket_perms → ghi nhớ blog → người dùng). Shop chưa ai mở máy bán kể từ khi bật ⇒ chưa kéo
  * (trạng thái no_user), máy bán vẫn dùng nguồn cũ.
  *
+ * CHỮ KÝ: plugin TTCK cố ý khoá tài khoản nhận vào tệp (sửa CSDL không đổi được tiền chảy về đâu). Bảng này bù lại bằng cột sig =
+ * HMAC-SHA256(blog|chi nhánh|BIN|số TK|chủ TK, khoá suy từ muối wp-config): ai chỉ sửa được CSDL (vd chèn SQL) không ký lại được ⇒ for_blog
+ * trả null ⇒ máy bán lùi nguồn cũ, không quét vào tài khoản lạ.
+ *
  * Lịch: chạy sau lượt kéo danh mục (cùng cron TGS_Acc_Catalog_Sync::CRON, 5 phút). Tắt khẩn: define('TGS_ACC_PULL_QR_ACCOUNT', false).
  * Kế toán chưa có lệnh (404) / lỗi mạng / vé lỗi ⇒ giữ nguyên dòng cũ, lượt sau thử lại. Bảng chỉ để tgs_pos đọc
  * (TGS_Acc_Qr_Account_Sync::for_blog); tắt bridge thì không ai ghi, tgs_pos lùi về nguồn cũ (P-0 ý 4).
@@ -27,7 +31,7 @@ if (!defined('ABSPATH')) {
 
 final class TGS_Acc_Qr_Account_Sync
 {
-    const DB_VERSION = '1';
+    const DB_VERSION = '2';
     const DB_OPTION = 'tgs_acc_md_bank_account_db';
     const TABLE = 'tgs_acc_md_bank_account';
     const PATH = '/api/v1/bank-accounts/pos-qr';
@@ -80,6 +84,7 @@ final class TGS_Acc_Qr_Account_Sync
             currency VARCHAR(3) NOT NULL DEFAULT 'VND',
             version INT UNSIGNED NOT NULL DEFAULT 1,
             content_hash VARCHAR(64) NOT NULL DEFAULT '',
+            sig VARCHAR(64) NOT NULL DEFAULT '',
             payload LONGTEXT NULL,
             is_deleted TINYINT(1) NOT NULL DEFAULT 0,
             pulled_at DATETIME NULL,
@@ -133,12 +138,24 @@ final class TGS_Acc_Qr_Account_Sync
             return null;
         }
         global $wpdb;
-        $r = $wpdb->get_row($wpdb->prepare('SELECT branch_code, scope, bank_code, bank_name, bin, account_no, holder, currency, version, pulled_at FROM '
+        $r = $wpdb->get_row($wpdb->prepare('SELECT sig, branch_code, scope, bank_code, bank_name, bin, account_no, holder, currency, version, pulled_at FROM '
             . self::table() . " WHERE source = 'ketoan' AND source_code = %s AND is_deleted = 0", (string) $blog), ARRAY_A);
         if (!$r || !preg_match('/^\d{6}$/', (string) $r['bin']) || trim((string) $r['account_no']) === '' || strtoupper((string) $r['currency']) !== 'VND') {
             return null;
         }
+        if (!hash_equals(self::sign($blog, $r['branch_code'], $r['bin'], $r['account_no'], $r['holder']), (string) $r['sig'])) {
+            error_log(sprintf('[tgs_acc_qr] shop %d: chữ ký tài khoản nhận QR không khớp — bỏ qua, máy bán dùng nguồn cũ', $blog));
+            return null;
+        }
+        unset($r['sig']);
         return $r;
+    }
+
+    /** HMAC của các trường quyết định tiền chảy về đâu. Khoá suy từ muối wp-config (không nằm trong CSDL). */
+    public static function sign($blog, $branch, $bin, $account_no, $holder)
+    {
+        $key = hash_hmac('sha256', 'tgs_acc_qr_account', wp_salt('auth'));
+        return hash_hmac('sha256', implode('|', [(int) $blog, (string) $branch, (string) $bin, (string) $account_no, (string) $holder]), $key);
     }
 
     /** Mọi dòng (đối chiếu / CLI). */
@@ -277,6 +294,7 @@ final class TGS_Acc_Qr_Account_Sync
         $hash = hash('sha256', wp_json_encode($content, JSON_UNESCAPED_UNICODE));
         $cols = ['branch_code' => $branch, 'scope' => $content['scope'], 'bank_code' => $content['code'], 'bank_name' => $content['bankName'], 'bin' => $content['bin'],
             'account_no' => $content['accountNo'], 'holder' => $content['holder'], 'currency' => 'VND', 'content_hash' => $hash,
+            'sig' => self::sign($key, $branch, $content['bin'], $content['accountNo'], $content['holder']),
             'payload' => wp_json_encode($content, JSON_UNESCAPED_UNICODE), 'pulled_at' => $now];
         if (!$old) {
             $wpdb->insert($T, $cols + ['source' => 'ketoan', 'source_code' => $key, 'version' => 1, 'is_deleted' => 0, 'created_at' => $now, 'updated_at' => $now]);
@@ -284,7 +302,7 @@ final class TGS_Acc_Qr_Account_Sync
             return ['state' => 'insert'];
         }
         if ($old['content_hash'] === $hash) {
-            $fix = ['pulled_at' => $now];
+            $fix = $cols; // ghi lại đủ cột: ai sửa số TK trong CSDL mà để nguyên content_hash thì lượt sau trả về đúng bản kế toán
             $state = 'same';
             if ((int) $old['is_deleted']) {
                 $fix += ['is_deleted' => 0, 'deleted_at' => null, 'updated_at' => $now];

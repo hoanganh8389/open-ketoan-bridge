@@ -74,6 +74,13 @@ $reply = ['branchCode' => 'QRT1', 'account' => $acc('9988776655', 'CONG TY MOI')
 $r = $Q::run(['fetch' => $fetch, 'blogs' => [2], 'force' => true]);
 check('đổi ⇒ update v2', ($r[2]['state'] ?? '') === 'update' && (int) $row()['version'] === 2 && $row()['account_no'] === '9988776655');
 
+// sửa thẳng CSDL (không ký lại được) ⇒ for_blog null; lượt kéo sau trả về đúng bản kế toán
+$wpdb->update($Q::table(), ['account_no' => '1111222233'], ['source' => 'ketoan', 'source_code' => '2']);
+check('sửa số TK trong CSDL ⇒ chữ ký sai ⇒ for_blog null (lùi nguồn cũ)', $Q::for_blog(2) === null);
+$r = $Q::run(['fetch' => $fetch, 'blogs' => [2], 'force' => true]);
+check('lượt kéo sau ghi lại bản kế toán ⇒ for_blog trả đúng số TK', ($r[2]['state'] ?? '') === 'same' && ($Q::for_blog(2)['account_no'] ?? '') === '9988776655', $r);
+check('for_blog không trả cột sig', !array_key_exists('sig', (array) $Q::for_blog(2)));
+
 // khuôn sai / lỗi gọi: giữ nguyên dòng
 foreach ([
     'BIN sai' => ['branchCode' => 'QRT1', 'account' => $acc('9988776655', 'X', '97041')],
