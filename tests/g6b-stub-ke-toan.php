@@ -39,6 +39,14 @@
  *   GET  /api/v1/m/pos/promo/quota?phone=  control.cust[<SĐT chữ số>] = { code, partners, items: [{key, quota, used}] } (không có → khách chưa có,
  *                                     items = control.cust_def lọc keys, used 0); SĐT < 9 số → 400; control.cust_mode = ok | e500 | old (kế toán cũ:
  *                                     không trả khoá customer) | slow (ngủ control.slow giây)
+ *   [2027-01-02 Võ Hoàng] G10 — đơn có voucher / đổi điểm (POST /api/v1/m/pos/orders có `vouchers`, `loyalty.redeem` hoặc mã control.loyalty_vouchers):
+ *                                     như kế toán thật kiểm + trừ TRONG lệnh ghi đơn: voucher cần quyền voucher:use, điểm / voucher đổi điểm cần
+ *                                     loyalty:read (thiếu → 422); control.vouchers[<mã>] = {issuer tgs|brand, faceValue, methodCode?}; mã đã dùng ở
+ *                                     đơn khác (<dir>/g10_used.json) → 422 VOUCHER_USED; điểm: control.points[<mã khách>] − đã trừ (<dir>/g10_points.json),
+ *                                     mỗi dòng đổi control.redeem_points (mặc định 200), thiếu → 422; tiền dòng tính lại (thuế control.tax_rate, mặc định 8);
+ *                                     cùng id đơn → đơn cũ (Idempotent-Replayed), không trừ lần hai. Mọi đơn có khách (customer.partnerId):
+ *                                     <dir>/g10_earned.json[id] = 1 (tích một lần theo id, như module loyalty entryByRef), g10_deliveries.json[id] = số lượt nhận
+ *                                     control.sso_drop_perms = [quyền…] → phiên đổi vé thiếu các quyền đó (vai kế toán không có)
  */
 // [2026-12-24 Nguyễn Văn Thủy] G6b — máy kế toán giả cho bài kiểm cầu nối shop nguồn local (đóng góp)
 $dir = getenv('G6B_STUB_DIR') ?: sys_get_temp_dir();
@@ -87,7 +95,8 @@ if ($method === 'POST' && $path === '/api/v1/auth/wp-sso') {
     $exp = $now + (int) ($ctl['token_ttl'] ?? 900);
     $token = $b64e('{"alg":"HS256"}') . '.' . $b64e(json_encode(['sub' => 'u' . $n, 'exp' => $exp])) . '.sig' . $n;
     $tokens = $state('tokens');
-    $tokens[$token] = ['perms' => $claims['perms'] ?? [], 'branch' => $claims['branch_code'] ?? '', 'exp' => $exp, 'n' => $n];
+    // [2027-01-02 Võ Hoàng] G10 — control.sso_drop_perms: vai kế toán của người dùng thiếu quyền (Core giao vé ∩ vai) (đóng góp)
+    $tokens[$token] = ['perms' => array_values(array_diff((array) ($claims['perms'] ?? []), (array) ($ctl['sso_drop_perms'] ?? []))), 'branch' => $claims['branch_code'] ?? '', 'exp' => $exp, 'n' => $n];
     $state('tokens', $tokens);
     header('Deprecation: true');
     $out(200, ['ok' => true, 'data' => ['token' => $token, 'user' => ['id' => 'u' . $n, 'email' => $claims['email'] ?? '', 'permissions' => $claims['perms'] ?? []]]]);
@@ -132,6 +141,76 @@ if ($method === 'POST' && $path === '/api/v1/m/pos/orders') {
     $order = ['id' => $id, 'code' => $code, 'total' => 238000, 'customer' => ['name' => 'Khách lẻ']];
     if (!empty($body['offlineCreatedAt'])) $order['offlineReview'] = ['outcome' => $mode === 'pending' ? 'pending_approval' : 'posted', 'reasons' => []];
     $okres = ['ok' => true, 'data' => ['order' => $order, 'nextReservedCodes' => [], 'einvoiceReview' => ['required' => false, 'lines' => [], 'warnings' => []]]];
+    // [2027-01-02 Võ Hoàng] G10 — voucher / đổi điểm kiểm + trừ trong lệnh ghi đơn; tích điểm một lần theo id đơn (đóng góp)
+    $g10_codes = array_values(array_unique(array_map(static function ($c) { return strtoupper(trim((string) $c)); }, (array) ($body['vouchers'] ?? []))));
+    $g10_redeem = (array) ($body['loyalty']['redeem'] ?? []);
+    $g10_lv = [];
+    foreach ((array) ($body['promotionSelections'] ?? []) as $x) {
+        $c = strtoupper(trim((string) ($x['code'] ?? '')));
+        if (($x['kind'] ?? '') === 'coupon' && isset($ctl['loyalty_vouchers'][$c])) $g10_lv[$c] = (int) $ctl['loyalty_vouchers'][$c];
+    }
+    $g10 = $g10_codes || $g10_redeem || $g10_lv;
+    $cust = (string) ($body['customer']['partnerId'] ?? '');
+    // Tích điểm như module loyalty (entryByRef): mỗi id đơn có khách một lần, dù gửi bao nhiêu lần (g10_deliveries đếm lượt nhận).
+    if (in_array($mode, ['ok', 'pending', 'dup'], true) && $cust !== '') {
+        $dl = $state('g10_deliveries'); $dl[$id] = (int) ($dl[$id] ?? 0) + 1; $state('g10_deliveries', $dl);
+        $earn = $state('g10_earned'); if (!isset($earn[$id])) { $earn[$id] = 1; $state('g10_earned', $earn); }
+    }
+    if (in_array($mode, ['ok', 'pending', 'dup'], true) && $g10) {
+        $done = $state('g10_orders');
+        if (isset($done[$id])) { header('Idempotent-Replayed: true'); $out(200, ['ok' => true, 'data' => ['order' => $done[$id], 'nextReservedCodes' => [], 'einvoiceReview' => ['required' => false, 'lines' => [], 'warnings' => []]]]); }
+        if ($g10_codes && !in_array('voucher:use', (array) $sess['perms'], true)) $err(422, 'VALIDATION_ERROR', 'Chưa dùng voucher được: thiếu quyền voucher:use', ['reason' => 'VOUCHER_UNAVAILABLE', 'field' => 'vouchers']);
+        if (($g10_redeem || $g10_lv) && !in_array('loyalty:read', (array) $sess['perms'], true)) $err(422, 'VALIDATION_ERROR', 'Chưa đổi điểm / dùng voucher được: thiếu quyền loyalty:read', ['field' => 'loyalty']);
+        if ($g10_codes && $cust === '') $err(422, 'VALIDATION_ERROR', 'Đơn dùng voucher phải chọn khách', ['reason' => 'VOUCHER_NEED_CUSTOMER', 'field' => 'customer']);
+        $used = $state('g10_used');
+        foreach ($g10_codes as $c) {
+            if (!isset($ctl['vouchers'][$c])) $err(422, 'VALIDATION_ERROR', 'Không có voucher ' . $c, ['reason' => 'VOUCHER_NOT_FOUND', 'field' => 'vouchers', 'items' => [['code' => $c]]]);
+            if (isset($used[$c]) && $used[$c] !== $id) $err(422, 'VALIDATION_ERROR', 'Voucher ' . $c . ' đã dùng ở đơn ' . $used[$c], ['reason' => 'VOUCHER_USED', 'field' => 'vouchers', 'items' => [['code' => $c, 'usedIn' => ['refCode' => $used[$c]]]]]);
+        }
+        $pts = $state('g10_points');
+        $bal = (int) ($pts[$cust] ?? ($ctl['points'][$cust] ?? 0));
+        $need_pts = count($g10_redeem) * (int) ($ctl['redeem_points'] ?? 200);
+        if ($need_pts > $bal) $err(422, 'VALIDATION_ERROR', 'Không đủ điểm: cần ' . $need_pts . ', còn ' . $bal, ['field' => 'loyalty']);
+        $rate = (float) ($ctl['tax_rate'] ?? 8);
+        $lines = [];
+        $gross = [];
+        foreach ((array) ($body['lines'] ?? []) as $i => $l) {
+            $gross[$i] = !empty($l['isGift']) ? 0 : (int) round((float) $l['clientUnitPrice'] * (float) $l['unitQty'] - (float) ($l['promoDiscount'] ?? 0));
+        }
+        $disc = array_sum(array_map(static function ($c) use ($ctl) { return ($ctl['vouchers'][$c]['issuer'] ?? 'tgs') === 'tgs' ? (int) $ctl['vouchers'][$c]['faceValue'] : 0; }, $g10_codes)) + array_sum($g10_lv);
+        $disc = min($disc, array_sum($gross));
+        $big = $gross ? array_search(max($gross), $gross, true) : null;
+        $uses = [];
+        foreach ($g10_codes as $c) if (($ctl['vouchers'][$c]['issuer'] ?? 'tgs') === 'tgs') $uses[] = ['code' => $c, 'issuer' => 'tgs', 'kind' => 'discount', 'amount' => (int) $ctl['vouchers'][$c]['faceValue']];
+        foreach ((array) ($body['lines'] ?? []) as $i => $l) {
+            $g = $gross[$i] - ($i === $big ? $disc : 0);
+            $net = (int) round($g / (1 + $rate / 100));
+            $lines[] = ['lineId' => $l['lineId'], 'sku' => $l['sku'], 'unitName' => $l['unitName'], 'unitQty' => $l['unitQty'], 'unitRatio' => 1, 'unitPrice' => $l['clientUnitPrice'],
+                'taxRate' => $rate, 'amount' => $net, 'taxAmount' => $g - $net] + ($i === $big && $disc ? ['voucherDiscount' => $disc] : []) + (!empty($l['isGift']) ? ['isGift' => true] : []) + (isset($l['giftKey']) ? ['giftKey' => $l['giftKey']] : []);
+        }
+        $total = array_sum($gross) - $disc;
+        $brand = 0;
+        foreach ($g10_codes as $c) {
+            $v = $ctl['vouchers'][$c];
+            if (($v['issuer'] ?? 'tgs') !== 'brand') continue;
+            $a = min((int) $v['faceValue'], $total - $brand);
+            $uses[] = ['code' => $c, 'issuer' => 'brand', 'kind' => 'payment', 'amount' => $a, 'methodCode' => (string) ($v['methodCode'] ?? 'VCH')];
+            $brand += $a;
+        }
+        $p = (array) ($body['payment'] ?? []);
+        if (($p['mode'] ?? '') === 'cash' && (int) ($p['cashGiven'] ?? 0) < $total - $brand) $err(422, 'VALIDATION_ERROR', 'Khách đưa ' . (int) ($p['cashGiven'] ?? 0) . ', còn thiếu ' . ($total - $brand - (int) ($p['cashGiven'] ?? 0)), ['reason' => 'POS_CASH_INSUFFICIENT']);
+        if (($p['mode'] ?? '') === 'cash') $p['change'] = (int) $p['cashGiven'] - ($total - $brand);
+        foreach ($g10_codes as $c) $used[$c] = $id;
+        $state('g10_used', $used);
+        if ($need_pts) { $pts[$cust] = $bal - $need_pts; $state('g10_points', $pts); }
+        $order = ['id' => $id, 'code' => $code, 'status' => 'completed', 'customer' => ['id' => $cust, 'name' => (string) ($body['customer']['name'] ?? '')], 'lines' => $lines,
+            'subtotal' => array_sum(array_column($lines, 'amount')), 'taxTotal' => array_sum(array_column($lines, 'taxAmount')), 'total' => $total, 'payment' => $p]
+            + ($uses ? ['voucherUses' => $uses] : []) + ($g10_lv ? ['usedVouchers' => array_keys($g10_lv)] : []) + ($cust !== '' ? ['loyalty' => ['redeemed' => $need_pts, 'balanceAfter' => $bal - $need_pts]] : []);
+        if (!empty($body['offlineCreatedAt'])) $order['offlineReview'] = ['outcome' => 'posted', 'reasons' => []];
+        $done[$id] = $order;
+        $state('g10_orders', $done);
+        $out(201, ['ok' => true, 'data' => ['order' => $order, 'nextReservedCodes' => [], 'einvoiceReview' => ['required' => false, 'lines' => [], 'warnings' => []]]]);
+    }
     switch ($mode) {
         case 'ok': case 'pending': $out(201, $okres);
         case 'dup': header('Idempotent-Replayed: true'); $out(200, $okres);
